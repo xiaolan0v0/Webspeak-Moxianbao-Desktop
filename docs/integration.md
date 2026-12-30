@@ -16,7 +16,7 @@
 
 ## Windows 实机测试
 
-在 `src-tauri` 运行以下单独的测试，需要可访问魔仙堡首页。测试使用独立 WebView2 配置目录，暂时注册并释放 Ctrl+Alt+Shift+F10，验证三个通道、音效列表、重复绑定拒绝、两个窗口的模拟内容及关闭。不会加入频道或播放声音。
+在 `src-tauri` 运行以下单独的测试，需要可访问魔仙堡首页。测试使用独立 WebView2 配置目录，暂时注册并释放 Ctrl+Alt+Shift+F10，验证三个通道、音效列表、缺少物理键码时的按键录制、重复绑定拒绝、两个窗口的模拟内容、最小化后显示及关闭。不会加入频道或播放声音。
 
 ```powershell
 cargo test --release --features custom-protocol --locked desktop_channels_and_windows -- --ignored --nocapture

@@ -63,6 +63,21 @@ fn probe(app: &AppHandle) {
     .unwrap();
     wait_for(app, MAIN, "window.keysVerified===true");
     main.eval(
+        r#"
+        const capture=document.querySelector('#rows .shortcut');
+        capture.click();
+        capture.dispatchEvent(new KeyboardEvent('keydown',{
+          key:'F10', ctrlKey:true, altKey:true, shiftKey:true, bubbles:true
+        }));
+    "#,
+    )
+    .unwrap();
+    wait_for(
+        app,
+        MAIN,
+        "document.querySelector('#rows .shortcut')?.textContent==='Ctrl+Alt+Shift+F10'",
+    );
+    main.eval(
         "document.getElementById('displayTab').click();document.getElementById('preview').click()",
     )
     .unwrap();
@@ -72,6 +87,17 @@ fn probe(app: &AppHandle) {
         "document.querySelectorAll('.member').length===2 && !document.body.hidden",
     );
     wait_for(app,"lyrics","document.getElementById('line')?.textContent==='在魔仙堡，听见彼此' && !document.body.hidden");
+    main.minimize().unwrap();
+    assert!(app
+        .get_webview_window("voice")
+        .unwrap()
+        .is_visible()
+        .unwrap());
+    assert!(app
+        .get_webview_window("lyrics")
+        .unwrap()
+        .is_visible()
+        .unwrap());
     main.eval("document.getElementById('preview').click()")
         .unwrap();
     wait_for(app, "voice", "document.body.hidden");

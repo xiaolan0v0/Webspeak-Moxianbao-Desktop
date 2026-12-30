@@ -8,6 +8,15 @@ test("key capture uses physical keys and rejects plain typing and reserved combi
   assert.equal(chord({code:"F8"}),"F8")
   for (const e of [{code:"KeyQ"},{code:"Digit0"},{code:"F12"},{code:"F4",altKey:true},{code:"Enter",ctrlKey:true}]) assert.equal(chord(e),null)
 })
+test("key capture supports Windows input without a physical scan code",()=>{
+  assert.equal(chord({code:"", key:"F9",ctrlKey:true,shiftKey:true}),"Ctrl+Shift+F9")
+  assert.equal(chord({code:"Unidentified",key:"9",ctrlKey:true,altKey:true}),"Ctrl+Alt+Digit9")
+  assert.equal(chord({key:"3",location:3,altKey:true}),"Alt+Numpad3")
+  assert.equal(chord({key:"j",ctrlKey:true}),"Ctrl+KeyJ")
+  assert.equal(chord({key:"Unidentified",keyCode:119}),"F8")
+  assert.equal(chord({code:"KeyQ",key:"a",ctrlKey:true}),"Ctrl+KeyQ")
+  for(const event of [{key:"F12"},{keyCode:123},{key:"F4",altKey:true},{key:"字",isComposing:true,ctrlKey:true},{key:"4"},{code:"Space",keyCode:119}]) assert.equal(chord(event),null)
+})
 test("stable sound IDs, stop and duplicate rejection",()=>{
   const rows=[{key:"Ctrl+Digit1",action:"server:uwu_102"},{key:"Alt+KeyX",action:"local:loc_12"},{key:"F8",action:"stop"}]
   assert.deepEqual(validateBindings(rows),["Ctrl+Digit1","Alt+KeyX","F8"])

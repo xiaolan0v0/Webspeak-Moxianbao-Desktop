@@ -207,13 +207,13 @@ function renderRows() {
     button.className="shortcut"
     const label=row.key.replace(/Key|Digit/g,"").replace("Numpad","小键盘 ")||"录制快捷键"
     button.textContent=label
-    button.onclick=()=>{recording=row;button.textContent="请按组合键…"}
+    button.onclick=()=>{recording=row;$("error").textContent="";button.textContent="请按组合键…"}
     button.onblur=()=>{if(recording===row) recording=null;button.textContent=label}
     button.onkeydown=e=>{
       if(recording!==row || e.key==="Tab") return
       e.preventDefault()
       if(e.key==="Escape") {button.blur();return}
-      if(e.repeat || ["Alt","Control","Shift","Meta"].includes(e.key)) return
+      if(e.repeat || e.isComposing || ["Alt","Control","Shift","Meta","AltGraph"].includes(e.key)) return
       const value=chord(e)
       if(!value) $("error").textContent="请使用 Ctrl 或 Alt 加字母或数字，或选用功能键。"
       else assign(row,value)
