@@ -1,0 +1,236 @@
+--- a/ws2-modules/media-hub.js
++++ b/ws2-modules/media-hub.js
+@@ -441,7 +441,7 @@
+     if (!channel) return null;
+     var self = channel.members.find(function (m) { return m.isSelf; });
+     var status = self.inputMuted ? "muted" : "connected";
+-    if (mode === "off") return { status: status };
++    if (mode === "off") return { status: status, channel: channel.id };
+     var botId = hideBot ? findBotVoiceClientId() : null;
+     var members = [];
+     channel.members.forEach(function (m) {
+@@ -505,7 +505,7 @@
+       if (next !== Infinity) expiry = window.setTimeout(sync, next - now);
+       return overlayFrame(snapshot.members, mode === "speakers");
+     }
+-    var selector = '.ws-skin-root[data-ws-skin="ysumc.atelier"] [data-ws-plugin-part="ysumc-voice.channel-tree"]';
++    var selector = '.ws-skin-root[data-ws-skin="' + (mxbDesktop ? "moxianbao.atelier" : "ysumc.atelier") + '"] [data-ws-plugin-part="ysumc-voice.channel-tree"]';
+     function attached() {
+       return !!window.__ysumcPluginSession && tree && !tree.isUnmounted &&
+         tree.vnode.el && tree.vnode.el.isConnected && document.querySelector(selector);
+@@ -516,6 +516,13 @@
+     }
+     function send(snapshot) {
+       if (stopOverlay !== stop) return;
++      if (mxbDesktop) {
++        var roomId = snapshot && snapshot.channel != null ? String(snapshot.channel) : "";
++        if (mxbRoom !== roomId) {
++          mxbRoom = roomId;
++          window.dispatchEvent(new CustomEvent("mxb:room", { detail: roomId }));
++        }
++      }
+       var frame = version === 2 ? settleSpeakers(snapshot) :
+         snapshot && overlayFrame(snapshot.members, mode === "speakers");
+       var message = { type: "roster", frame: frame };
+@@ -552,6 +559,10 @@
+     function stop() {
+       if (stopOverlay !== stop) return;
+       stopOverlay = null;
++      if (mxbDesktop) {
++        mxbRoom = "";
++        window.dispatchEvent(new CustomEvent("mxb:room", { detail: "" }));
++      }
+       release();
+       window.clearInterval(timer);
+       window.removeEventListener("ysumc:plugin-session", sync);
+@@ -580,6 +591,7 @@
+ 
+   // YSUMCL manages the account and closes the lobby from its own header.
+   function installLauncherControls() {
++    if (mxbDesktop) return;
+     if (document.getElementById("ysumcl-atelier-controls")) return;
+     var css = makeEl("style", "", [
+       '.ws-skin-root[data-ws-skin="ysumc.atelier"] [data-ws-plugin-part="ysumc-home.connection-form"] #ysumc-switch-account,',
+@@ -589,14 +601,18 @@
+     document.head.appendChild(css);
+   }
+ 
+-  if (window.parent !== window && window.location.origin === "https://vc.ysumc.net") {
+-    var launcherOrigins = ["http://localhost:5201", "http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"];
++  var mxbRoom = "";
++  var mxbDesktop = window.parent !== window && window.location.origin === "https://ts.xiaolan0v0.online" && SITE_CFG.soundboardEnabled === true;
++  if (window.parent !== window && (mxbDesktop || window.location.origin === "https://vc.ysumc.net")) {
++    var launcherOrigins = mxbDesktop ? ["http://tauri.localhost", "https://tauri.localhost"] :
++      ["http://localhost:5201", "http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"];
+     // Apply before the first render where supported, otherwise use the verified parent message.
+     var parents = window.location.ancestorOrigins;
+     if (parents && launcherOrigins.indexOf(parents[0]) >= 0) installLauncherControls();
+     window.addEventListener("message", function (event) {
+       if (event.source !== window.parent || !event.data || event.ports.length !== 1 ||
+           launcherOrigins.indexOf(event.origin) < 0) return;
++      if (mxbDesktop && event.data.version !== 2) return;
+       if (event.data.type === "ysumcl.overlay.connect" && event.data.version === 1 &&
+           typeof event.data.speakersOnly === "boolean") {
+         connectOverlay(event.ports[0], event.data.speakersOnly ? "speakers" : "channel",
+@@ -621,6 +637,13 @@
+         if (e.data.type === "disconnect") {
+           closeDesktopLyrics();
+           if (dom) updateTickDom(true);
++        } else if (mxbDesktop && e.data.type === "action" && dom && window.__ysumcPluginSession &&
++                   e.data.action === "open") {
++          lyricAction("desktop");
++          toggleFloatingLyrics(true);
++          pollMusic();
++        } else if (mxbDesktop && e.data.type === "action" && e.data.action === "unlock" && st.floatLyricOn) {
++          lyricAction("unlock");
+         } else if (unifiedLyrics && e.data.type === "action" && st.floatLyricOn &&
+                    ["web", "dual", "translate", "lock", "close", "fallback"].indexOf(e.data.action) >= 0) {
+           lyricAction(e.data.action);
+--- a/ws1-soundboard/soundboard.js
++++ b/ws1-soundboard/soundboard.js
+@@ -366,7 +366,9 @@
+     updatePlaybackIndicators();
+   }
+ 
++  var playEpoch = 0;
+   function stopAllVoices() {
++    playEpoch++;
+     var list = activeVoices.slice();
+     for (var i = 0; i < list.length; i += 1) {
+       try { list[i].src.stop(); } catch (_) {}
+@@ -417,8 +419,10 @@
+       stopAllVoices();
+     }
+ 
++    var epoch = playEpoch;
+     var bridge = getRtcBridge();
+     var useTx = !previewOnly && st.broadcastOn && Boolean(bridge);
++    if (opts && opts.shortcut && st.broadcastOn && !bridge) return;
+     if (!previewOnly && st.broadcastOn && !bridge) {
+       toast("未建立 WebRTC 语音连接，仅本地试听", false);
+     }
+@@ -437,6 +441,10 @@
+ 
+     try {
+       var audioBuf = await fetchDecodedBuffer(item, scope, ctx);
++      if (epoch !== playEpoch || (useTx && bridge !== getRtcBridge())) return;
++      if (opts && opts.shortcut && useTx && !st.broadcastOn) return;
++      if (opts && opts.shortcut && (!desktopRoom || !window.__ysumcPluginSession ||
++          opts.session !== window.__ysumcPluginSession || opts.room !== desktopRoom)) return;
+       var src = ctx.createBufferSource();
+       src.buffer = audioBuf;
+       var itemVol = Number.isFinite(Number(item.volume)) ? Number(item.volume) : 1;
+@@ -1478,6 +1486,7 @@
+   }
+ 
+   function renderAll() {
++    publishSounds();
+     if (!ui) return;
+     renderHeaderState();
+     renderCategories();
+@@ -1532,6 +1541,7 @@
+     bcastBtn.onclick = function () {
+       st.broadcastOn = !st.broadcastOn;
+       writeStr("mxb_sb_broadcast", st.broadcastOn ? "1" : "0");
++      publishSounds();
+       renderHeaderState();
+     };
+     left.appendChild(bcastBtn);
+@@ -1806,6 +1816,97 @@
+     if (st.activeTab) setSoundboardTabActive(true);
+   }
+ 
++  // Only the trusted desktop parent can bind a message port. No audio or account data crosses it.
++  var desktopPort = null, desktopRoom = "", soundSnapshot = "", warmKeys = [], warmEpoch = 0;
++  function findSound(key) {
++    if (typeof key !== "string" || key.length > 150) return null;
++    var scope = key.split(":")[0];
++    var list = scope === "local" ? st.localItems : scope === "server" ? st.serverItems : [];
++    var item = list.find(function (v) { return scope + ":" + v.id === key; });
++    return item ? { item: item, scope: scope } : null;
++  }
++  function publishSounds(force) {
++    if (!desktopPort) return;
++    var data = { type: "sounds", broadcast: st.broadcastOn, items: [] };
++    function collect(items, scope) {
++      items.slice(0, 500).forEach(function (item) {
++        data.items.push({ key: scope + ":" + item.id, name: String(item.name || "").slice(0, 100) });
++      });
++    }
++    collect(st.serverItems, "server");
++    collect(st.localItems, "local");
++    var snapshot = JSON.stringify(data);
++    if (force || snapshot !== soundSnapshot) {
++      soundSnapshot = snapshot;
++      desktopPort.postMessage(data);
++      warmSounds();
++    }
++  }
++  async function warmSounds() {
++    var generation = ++warmEpoch;
++    if (!desktopRoom || !window.__ysumcPluginSession) return;
++    var bridge = getRtcBridge();
++    var ctx = st.broadcastOn ? bridge && bridge.ctx : (warmKeys.length && getLocalCtx());
++    if (!ctx) return;
++    for (var key of warmKeys.slice(0, 12)) {
++      if (generation !== warmEpoch) return;
++      var sound = findSound(key);
++      if (sound) {
++        try { await fetchDecodedBuffer(sound.item, sound.scope, ctx); } catch (_) {}
++      }
++    }
++  }
++  function disconnectDesktop() {
++    if (desktopPort) desktopPort.close();
++    desktopPort = null;
++    warmKeys = [];
++    warmEpoch++;
++    playEpoch++;
++  }
++  if (window.parent !== window && window.location.origin === "https://ts.xiaolan0v0.online") {
++    window.addEventListener("mxb:room", function (e) {
++      if (desktopRoom && desktopRoom !== e.detail) stopAllVoices();
++      desktopRoom = e.detail;
++      if (desktopRoom && desktopPort && !st.serverLoaded && !st.loadingServer) fetchServerList();
++      warmSounds();
++    });
++    window.addEventListener("ysumc:plugin-session", function () {
++      if (!desktopPort) return;
++      playEpoch++;
++      if (!window.__ysumcPluginSession) { desktopRoom = ""; stopAllVoices(); }
++      warmSounds();
++    });
++    window.addEventListener("pagehide", disconnectDesktop);
++    window.addEventListener("message", function (e) {
++      if (e.source !== window.parent || !["http://tauri.localhost","https://tauri.localhost"].includes(e.origin) ||
++          !e.data || e.data.type !== "mxb.soundboard.connect" || e.data.version !== 1 || e.ports.length !== 1) return;
++      disconnectDesktop();
++      var port = desktopPort = e.ports[0];
++      function refresh() {
++        Promise.allSettled([fetchServerList(), fetchLocalList()]).then(function () {
++          if (desktopPort === port) publishSounds(true);
++        });
++      }
++      port.onmessage = function (event) {
++        var msg = event.data;
++        if (port !== desktopPort || !msg) return;
++        if (msg.type === "disconnect") return disconnectDesktop();
++        if (msg.type === "refresh") return refresh();
++        if (msg.type === "warm" && Array.isArray(msg.keys)) {
++          warmKeys = msg.keys.slice(0,64).filter(function (k) { return typeof k === "string"; });
++          return warmSounds();
++        }
++        if (msg.type === "stop") return stopAllVoices();
++        if (msg.type !== "play" || !desktopRoom || !window.__ysumcPluginSession) return;
++        var sound = findSound(msg.key);
++        if (sound && !st.loadingIds[msg.key]) {
++          playSound(sound.item, sound.scope, { shortcut: true, session: window.__ysumcPluginSession, room: desktopRoom });
++        }
++      };
++      refresh();
++    });
++  }
++
+   function boot() {
+     if (!document.body) return;
+     var obs = new MutationObserver(mountIfReady);

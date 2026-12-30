@@ -1,0 +1,24 @@
+*{box-sizing:border-box}
+html,body{margin:0;background:transparent;overflow:hidden;user-select:none;color:white;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif}
+#voice{padding:5px;direction:ltr}
+#voice.right{direction:rtl}
+.member{display:flex;gap:9px;align-items:center;padding:6px 11px 6px 7px;margin-bottom:4px;font-weight:600;width:fit-content;max-width:100%;border-radius:12px;border:1px solid #e6eeff30;background:#0b162ddb;box-shadow:0 2px 5px #0713271a}
+.member b{background:#ffffff1f;border-radius:50%;width:25px;text-align:center;line-height:25px;flex:none;font-size:12px}
+.member span{direction:ltr;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.member i{font-size:11px;color:#ffbdaf;white-space:nowrap;font-style:normal}
+.talking{border-color:#4ef0bf;background:#003b33ee;color:#e9fffb}
+.talking b{background:#47ecc3;color:#0a4238}
+.talking i{color:#80ffda}
+#voice .more{display:inline-block;padding:4px 10px;background:#101d32cd;border-radius:9px;font-size:12px}
+#lyrics{height:100vh;text-align:center;--size:34px}
+main{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:4px 10px 38px;border-radius:18px;background:linear-gradient(90deg,#101d3700,#101d375e 23%,#101d375e 77%,#101d3700)}
+#drag{cursor:move;width:100%;padding:4px 10px}
+#line,#sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.25;font-weight:750;letter-spacing:.025em;text-shadow:0 1px 3px #070e20,0 2px 10px #06142b,0 0 3px #0f2341}
+#line{font-size:var(--size);color:#f6fcff}
+#sub{font-size:calc(var(--size) * .72);margin-top:6px;color:#9eeaff}
+#sub:empty{display:none}
+nav{position:absolute;bottom:4px;display:flex;gap:4px;justify-content:center;background:#121e33ec;border:1px solid #e0efff40;border-radius:12px;padding:4px;opacity:0;transition:opacity .18s}
+body:hover nav,nav:focus-within{opacity:1}
+.locked nav{display:none}
+button{font:inherit;font-size:12px;background:none;color:white;border-radius:7px;padding:5px 10px;cursor:pointer;border:0}
+button:hover,button[aria-pressed=true]{background:#365b91;color:#d3f2ff}
