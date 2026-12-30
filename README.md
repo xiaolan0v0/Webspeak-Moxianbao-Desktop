@@ -21,6 +21,8 @@
 
 应用优先使用当前用户的 LocalAppData，无法写入时尝试 EXE 同级的 `WebspeakData`。无需管理员权限，建议放在自己的可写目录。更新前退出旧版，保留数据目录，只替换 EXE。不要将个人数据目录一起分享。浏览器、早期临时预览和正式客户端的数据各自独立。
 
+若启动后迟迟没有窗口，可在可写目录使用 [带日志的启动脚本](tools/launch-with-log.cmd)。将脚本放在 EXE 旁，文件名从 `应用名.exe` 对应改成 `应用名.诊断.cmd`，双击脚本后在同目录查看 `startup-数字.log`。脚本通过 Windows PowerShell 启动同一个 EXE，保留系统权限提示，运行期间不需要修改执行策略。
+
 ## 构建
 
 在 [Actions → Windows EXE](https://github.com/xiaolan0v0/Webspeak-Moxianbao-Desktop/actions/workflows/windows.yml) 选择 **Run workflow**。成功后可从该次运行的 **Artifacts** 下载压缩包，构建产物保留 7 天，未做代码签名。
