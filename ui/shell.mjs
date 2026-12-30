@@ -1,17 +1,18 @@
-import {origin, chord, soundKey, validateBindings, roster, readTrack, readClock} from "./model.mjs"
-
-const $ = id => document.getElementById(id)
-const {invoke} = window.__TAURI__.core
-const layers = new BroadcastChannel("mxb.desktop.v1")
-const storageKey = "mxb.desktop.settings.1"
+import {origin,chord,soundKey,roster,readTrack,readClock,settings,pageOf,wheelAction,placement} from "./model.mjs"
+const $=id=>document.getElementById(id)
+const {invoke}=window.__TAURI__.core
+const layers=new BroadcastChannel("mxb.desktop.v1")
+const storageKey="mxb.desktop.settings.2"
 let stored
-try { stored=JSON.parse(localStorage.getItem(storageKey)) } catch {}
-const cfg = {mode:"off", self:false, bot:false, x:2, y:50, size:34, enabled:false, rows:[], ...stored}
-const save = () => localStorage.setItem(storageKey, JSON.stringify(cfg))
-let status="offline", lastRoster=0, frame=null, opts=null, track=null, clock=null
-let voice,lyrics,sounds, library=[], broadcast=false, ready=false, catalog=false
-let draft=[], recording=null, shortcuts=new Map(), noticeTimer, demo=false, demoTimer
-const connected = () => status!=="offline" && Date.now()-lastRoster < 15000
+try { stored=JSON.parse(localStorage.getItem(storageKey)??localStorage.getItem("mxb.desktop.settings.1")) } catch {}
+const cfg=settings(stored)
+const save=()=>localStorage.setItem(storageKey,JSON.stringify(cfg))
+let status="offline",lastRoster=0,frame=null,opts=null,track=null,clock=null
+let voice,lyrics,sounds,library=[],broadcast=false,ready=false,catalog=false
+let noticeTimer,demo=false,demoTimer,heartbeat,lyricTimer,lyricReady=false
+let expanded=false,blur=0,lyricVisible=true,cleared=0
+let wheel=null,sequence=0,wheelTimer,hotkey,draft,recording=false
+const connected=()=>["connected","muted"].includes(status)&&Date.now()-lastRoster<15000
 function notice(text) {
   $("notice").textContent=text
   $("notice").hidden=false
@@ -26,39 +27,53 @@ function channel(type,version,extra,receive) {
   $("site").contentWindow.postMessage({type,version,...extra},origin,[port2])
   return port1
 }
-function showStatus() {
-  $("status").textContent = !lastRoster ? "等待站点响应" :
-    ({offline:"未加入频道",connected:"已连接",muted:"已闭麦"})[status]
+
+function showStatus(){
+  $("status").textContent=!lastRoster?"等待站点响应":
+    ({offline:"未加入频道",connected:"已连接",muted:"已闭麦",unknown:"语音状态未知"})[status]
   $("status").dataset.state=status
-  $("voice").setAttribute("aria-pressed",String(cfg.mode!=="off"))
-  $("lyrics").setAttribute("aria-pressed",String(!!opts))
-  $("lyricTitle").textContent = opts?.locked ? "解锁歌词" : "桌面歌词"
-  $("bridge").textContent = [lastRoster>0,ready,catalog].every(Boolean) ? "桌面功能已连接" : "正在连接桌面功能"
+  $("hint").textContent=status==="unknown"?"暂时无法获取频道状态，正在重连":
+    opts?.locked?"在点歌台点击带锁的「词」解锁歌词":
+    cfg.mode==="off"?"从点歌台的「词」打开悬浮歌词":"切换应用时，语音覆盖层仍显示在主屏幕"
+  $("bridge").textContent=lastRoster&&ready&&catalog?"桌面功能已连接":"正在连接桌面功能"
+  $("keyHint").hidden=!cfg.enabled||hotkey==null
+  $("keyHint").textContent=keyLabel(cfg.wheel)
 }
 
-const previous={}, tasks={}
-function display(kind,visible,locked=false) {
-  const args={kind,visible,locked,x:kind==="voice"?cfg.x:50,y:kind==="voice"?cfg.y:91}
+const previous={},tasks={}
+function display(kind,visible,locked=false,extra={},force=false){
+  const args={kind,visible,locked,x:kind==="voice"?cfg.x:50,y:kind==="voice"?cfg.y:50,...extra}
   const hash=JSON.stringify(args)
-  if(previous[kind]===hash) return
+  if(!force&&previous[kind]===hash)return
   previous[kind]=hash
-  tasks[kind]=(tasks[kind]||Promise.resolve()).then(()=>invoke("set_layer",args)).catch(err=>{
+  tasks[kind]=(tasks[kind]||Promise.resolve()).then(()=>invoke("set_layer",args)).catch(error=>{
     delete previous[kind]
-    notice("窗口打开失败 " + err)
-    if(kind==="lyrics" && opts) lyricAction("fallback")
+    notice("窗口打开失败 "+error)
+    if(visible&&kind==="lyrics"&&opts)lyricAction("fallback")
+    if(visible&&kind==="wheel")closeWheel()
   })
 }
-function sendVoice() {
-  const data=demo ? {members:[{name:"魔仙堡 · 预览",speaking:true},{name:"小星星",muted:true}],extra:0} : frame
-  const visible=!!data && (demo || (connected() && cfg.mode!=="off"))
-  display("voice",visible,true)
-  layers.postMessage({kind:"voice",frame:visible?data:null,right:cfg.x>50})
+function sendVoice(force=false){
+  const data=demo?{members:[{name:"魔仙堡 · 预览",speaking:true},{name:"小星星",muted:true}],extra:0}:frame
+  const visible=!!data&&(demo||connected()&&cfg.mode!=="off")
+  display("voice",visible,true,{},force&&visible)
+  layers.postMessage({kind:"voice",frame:visible?data:null,x:cfg.x,y:cfg.y})
 }
-function sendLyrics(withTrack=true) {
-  const state=demo?{dual:true,bilingual:true,locked:true}:connected()?opts:null
-  display("lyrics",!!state,!!state?.locked)
-  const packet={kind:"lyrics",options:state,size:cfg.size,clock,demo}
-  if (withTrack) packet.track=track
+function layoutLyrics(){
+  const show=demo||!!opts&&connected()&&lyricVisible
+  display("lyrics",show,demo||!!opts?.locked,{expanded:!demo&&expanded,blur:demo?0:blur})
+  if(show&&!lyricReady&&!lyricTimer){
+    lyricTimer=setTimeout(()=>{
+      lyricTimer=null
+      if(!lyricReady&&opts&&!demo)lyricAction("fallback")
+    },8000)
+  }
+}
+function sendLyrics(withTrack=true){
+  layoutLyrics()
+  const options=demo?{dual:true,bilingual:true,locked:true}:connected()?opts:null
+  const packet={kind:"lyrics",options,clock,demo,cleared}
+  if(withTrack) packet.track=track
   layers.postMessage(packet)
 }
 function endDemo() {
@@ -76,213 +91,276 @@ $("preview").onclick=()=>{
   demoTimer=setTimeout(endDemo,10000)
 }
 function lyricAction(action) {message(lyrics,{type:"action",action})}
+
 layers.onmessage=({data})=>{
-  if(data?.ready==="voice") sendVoice()
-  if(data?.ready==="lyrics") sendLyrics()
-  if(!demo && opts && ["dual","translate","web","lock","close"].includes(data?.action)) lyricAction(data.action)
+  if(data?.ready==="voice")sendVoice()
+  if(data?.ready==="lyrics"){
+    lyricReady=true;clearTimeout(lyricTimer);lyricTimer=null;sendLyrics()
+  }
+  if(data?.ready==="wheel")renderWheel()
+  if(data?.kind==="wheel-input"&&wheel&&data.session===wheel.session&&data.page===wheel.page){
+    if(data.code===12||data.code===13)turn(data.code===12?-1:1,"dom")
+    else control(data.code)
+  }
+  if(!demo&&opts&&data?.kind==="lyric-ui"){
+    if(typeof data.visible==="boolean")lyricVisible=data.visible
+    if(typeof data.expanded==="boolean")expanded=data.expanded&&!opts.locked
+    if([0,1,2].includes(data.blur))blur=data.blur
+    if(["dual","translate","web","lock","close"].includes(data.action))lyricAction(data.action)
+    layoutLyrics()
+  }
 }
-function resetLyrics() {
-  opts=track=clock=null
-  showStatus()
-  sendLyrics()
+function resetLyrics(){
+  opts=track=clock=null;expanded=false;lyricVisible=true
+  clearTimeout(lyricTimer);lyricTimer=null
+  showStatus();sendLyrics()
 }
-function watchVoice() {
-  disconnect(voice)
-  frame=null
+function watchVoice(){
+  clearTimeout(heartbeat)
+  disconnect(voice);frame=null
+  const timeout=()=>{
+    if(status!=="offline")status="unknown"
+    frame=null;closeWheel();showStatus();sendVoice();sendLyrics()
+    heartbeat=setTimeout(watchVoice,30000)
+  }
+  heartbeat=setTimeout(timeout,12000)
   voice=channel("ysumcl.overlay.connect",2,{mode:cfg.mode,hideSelf:cfg.self,hideBot:cfg.bot},(m,p)=>{
-    if (p!==voice || m.type!=="roster" || !["offline","connected","muted"].includes(m.status)) return
-    const wasConnected=connected()
-    lastRoster=Date.now()
-    status=m.status
+    if(p!==voice||m.type!=="roster"||!["offline","connected","muted"].includes(m.status))return
+    clearTimeout(heartbeat);heartbeat=setTimeout(timeout,15000)
+    const before=connected()
+    lastRoster=Date.now();status=m.status
     frame=connected()?roster(m.frame):null
-    if (!connected()) track=clock=null
-    if (opts && wasConnected!==connected()) sendLyrics()
-    showStatus()
-    sendVoice()
+    if(!connected()){
+      track=clock=null
+      if(!wheel?.preview)closeWheel()
+    }
+    if(opts&&before!==connected()){lyricVisible=true;sendLyrics()}
+    showStatus();sendVoice()
   })
+  voice.onmessageerror=timeout
   sendVoice()
 }
-function connect() {
-  disconnect(lyrics); disconnect(sounds)
+function connect(){
+  closeWheel()
+  disconnect(lyrics);disconnect(sounds)
   ready=catalog=false;status="offline";lastRoster=0;library=[]
-  resetLyrics()
-  watchVoice()
+  resetLyrics();watchVoice()
   lyrics=channel("ysumcl.lyrics.connect",2,{},(m,p)=>{
-    if (p!==lyrics) return
-    if(m.type==="ready" && m.version===2) {ready=true;showStatus();return}
-    if(!ready) return
-    if(m.type==="state") {
-      if(m.desktop!==true) return resetLyrics()
-      opts={dual:m.dual===true,locked:m.locked===true,bilingual:m.bilingual===true}
+    if(p!==lyrics)return
+    if(m.type==="ready"&&m.version===2){ready=true;showStatus();return}
+    if(!ready)return
+    if(m.type==="state"){
+      if(!["desktop","dual","locked","bilingual"].every(k=>typeof m[k]==="boolean"))return
+      if(!m.desktop)return resetLyrics()
+      if(!opts||opts.locked&&!m.locked)lyricVisible=true
+      if(m.locked)expanded=false
+      opts={dual:m.dual,locked:m.locked,bilingual:m.bilingual,canSwitch:true}
       showStatus();sendLyrics()
-    } else if(opts && m.type==="track") {
+    }else if(opts&&m.type==="track"){
       const next=readTrack(m)
-      if (next?.trackId!==track?.trackId) clock=null
-      track=next
-      sendLyrics()
-    } else if(opts && m.type==="playback") {
+      if(next?.trackId!==track?.trackId)clock=null
+      track=next;sendLyrics()
+    }else if(opts&&m.type==="playback"){
       const next=readClock(m,track)
-      if(next) {clock=next;sendLyrics(false)}
-    } else if(m.type==="clear") {track=clock=null;sendLyrics()}
+      if(next){clock={...next,received:Date.now()};sendLyrics(false)}
+    }else if(m.type==="clear"){
+      clock=track=null;cleared++;sendLyrics()
+    }
   })
   sounds=channel("mxb.soundboard.connect",1,{},(m,p)=>{
-    if(p!==sounds || m.type!=="sounds" || !Array.isArray(m.items)) return
-    catalog=true
-    library=m.items.slice(0,1000).filter(i=>soundKey(i?.key)&&typeof i.name==="string")
-    broadcast=m.broadcast===true
-    showStatus()
-    if($("panel").open && !$("bindings").hidden && !recording) renderRows()
+    if(p!==sounds||m.type!=="sounds"||!Array.isArray(m.items))return
+    const items=m.items.slice(0,1000).filter(i=>soundKey(i?.key)&&typeof i.name==="string")
+    if(wheel&&(broadcast!==m.broadcast||JSON.stringify(library)!==JSON.stringify(items)))closeWheel()
+    catalog=true;library=items;broadcast=m.broadcast===true
+    showStatus();routing();warm()
   })
-  warm()
 }
 setInterval(()=>{
-  if(lastRoster && Date.now()-lastRoster>15000) {
-    lastRoster=0;status="offline";frame=null
-    resetLyrics();connect()
-  }
-  if(demo || frame) sendVoice()
-  if(demo || opts) sendLyrics(false)
+  if(demo||frame)sendVoice(true)
+  if(demo||opts)sendLyrics(false)
 },3500)
 
-$("voice").onclick=()=>{
-  cfg.mode=cfg.mode==="off"?"channel":"off"
+function updateMarker(){
+  const marker=$("marker")
+  Object.assign(marker.style,{left:cfg.x+"%",top:cfg.y+"%",transform:"translate(-"+cfg.x+"%,-"+cfg.y+"%)"})
+  marker.classList.toggle("right",cfg.x>50)
+}
+function move(x,y){
+  cfg.x=Math.max(0,Math.min(100,x));cfg.y=Math.max(0,Math.min(100,y))
+  updateMarker();save();sendVoice()
+}
+function setupOverlay(){
+  updateMarker()
+  function anchor(){
+    const box=$("settings").getBoundingClientRect()
+    $("display").style.left=Math.max(6,box.right-272)+"px"
+  }
+  anchor();window.addEventListener("resize",anchor)
   $("mode").value=cfg.mode
-  save();showStatus()
-  if(voice) watchVoice()
-  if(cfg.mode!=="off" && !connected()) notice("已开启，加入语音频道后显示成员")
-}
-$("lyrics").onclick=()=>{
-  endDemo()
-  if(!ready || !connected()) return notice("请先加入魔仙堡语音频道")
-  lyricAction(opts?(opts.locked?"unlock":"close"):"open")
-}
-function updateControls() {
-  for(const id of ["mode","self","bot","x","y","size"]) {
-    const input=$(id)
-    if(input.type==="checkbox") input.checked=cfg[id]
-    else input.value=cfg[id]
-    if(input.type==="range") $(id+"o").textContent=input.value+(id==="size"?" px":"%")
-    input.oninput=()=>{
-      cfg[id]=input.type==="range"?Number(input.value):input.type==="checkbox"?input.checked:input.value
-      if(input.type==="range") $(id+"o").textContent=input.value+(id==="size"?" px":"%")
-      save();showStatus()
-      if(id==="mode" && voice) watchVoice()
-      else if(id==="self" || id==="bot") message(voice,{type:"filters",hideSelf:cfg.self,hideBot:cfg.bot})
-      else if(id==="size") sendLyrics(false)
-      else sendVoice()
+  $("mode").onchange=e=>{
+    cfg.mode=e.target.value;save();showStatus()
+    if(voice)watchVoice()
+  }
+  for(const id of ["self","bot"]){
+    $(id).checked=cfg[id]
+    $(id).onchange=()=>{
+      cfg[id]=$(id).checked;save()
+      message(voice,{type:"filters",hideSelf:cfg.self,hideBot:cfg.bot})
     }
+  }
+  $("reset").onclick=()=>move(2,50)
+  const screen=$("position"),marker=$("marker")
+  let grabX,grabY
+  screen.onpointerdown=screen.onpointermove=e=>{
+    if(!e.isPrimary)return
+    const box=marker.getBoundingClientRect()
+    if(e.type==="pointerdown"){
+      if(e.button!==0)return
+      screen.setPointerCapture(e.pointerId)
+      const grabbed=marker.contains(e.target)
+      grabX=grabbed?e.clientX-box.left:box.width/2
+      grabY=grabbed?e.clientY-box.top:box.height/2
+    }else if(!screen.hasPointerCapture(e.pointerId))return
+    const area=screen.getBoundingClientRect()
+    const pos=placement(e.clientX-area.left-grabX,e.clientY-area.top-grabY,area.width-box.width,area.height-box.height)
+    move(pos.x,pos.y)
+  }
+  screen.onkeydown=e=>{
+    const step={ArrowUp:[0,-1],ArrowDown:[0,1],ArrowLeft:[-1,0],ArrowRight:[1,0]}[e.key]
+    if(step){e.preventDefault();move(cfg.x+step[0],cfg.y+step[1])}
   }
 }
 
-function warm() {
-  message(sounds,{type:"warm",keys:cfg.enabled?cfg.rows.map(r=>r.action).filter(soundKey):[]})
+// The website owns playback. A wheel session is a read-only snapshot of its
+// current list and route. Ignore delayed input after closing or changing pages.
+let page=0,lastScroll=null
+function warm(){
+  const entries=wheel?.slots??(cfg.enabled?pageOf(library,page).slots:[])
+  message(sounds,{type:"warm",keys:entries.map(item=>item.key)})
 }
-async function applyRows(rows,enabled) {
-  const keys=validateBindings(rows)
-  const ids=await invoke("configure_keys",{keys:enabled?keys:[]})
-  shortcuts=new Map(ids.map((id,i)=>[id,rows[i]]))
+function renderWheel(){
+  if(wheel) layers.postMessage({kind:"wheel",state:wheel})
 }
-function assign(row,key) {
-  row.key=key
-  recording=null
-  $("error").textContent=""
-  renderRows()
+function closeWheel(){
+  if(!wheel)return
+  const back=wheel.returnToPanel
+  wheel=null;clearTimeout(wheelTimer)
+  display("wheel",false)
+  layers.postMessage({kind:"wheel",state:null})
+  if(back&&!$("panel").open)$("panel").showModal()
 }
-function renderRows() {
-  $("routing").textContent = !catalog ? "正在读取音效板…" :
-    (broadcast?"当前播入频道，闭麦时也会发送。":"当前仅本地播放。")+"可在音效板切换。快捷键仅在已连接时播放。"
-  $("rows").replaceChildren()
-  draft.forEach((row,index)=>{
-    const line=document.createElement("div")
-    line.className="binding"
-    const select=document.createElement("select")
-    select.setAttribute("aria-label","音效 "+(index+1))
-    select.add(new Option("选择音效",""))
-    select.add(new Option("停止全部音效","stop"))
-    for(const item of library) select.add(new Option((item.key.startsWith("local:")?"本地 · ":"服务器 · ")+item.name,item.key))
-    if(row.action && row.action!=="stop" && !library.some(i=>i.key===row.action)) select.add(new Option("音效不可用 · "+row.action,row.action))
-    select.value=row.action
-    select.onchange=()=>{row.action=select.value}
-    const button=document.createElement("button")
-    button.className="shortcut"
-    const label=row.key.replace(/Key|Digit/g,"").replace("Numpad","小键盘 ")||"录制快捷键"
-    button.textContent=label
-    button.onclick=()=>{recording=row;$("error").textContent="";button.textContent="请按组合键…"}
-    button.onblur=()=>{if(recording===row) recording=null;button.textContent=label}
-    button.onkeydown=e=>{
-      if(recording!==row || e.key==="Tab") return
-      e.preventDefault()
-      if(e.key==="Escape") {button.blur();return}
-      if(e.repeat || e.isComposing || ["Alt","Control","Shift","Meta","AltGraph"].includes(e.key)) return
-      const value=chord(e)
-      if(!value) $("error").textContent="请使用 Ctrl 或 Alt 加字母或数字，或选用功能键。"
-      else assign(row,value)
-    }
-    const remove=document.createElement("button")
-    remove.textContent="删除"
-    remove.onclick=()=>{draft.splice(index,1);renderRows()}
-    line.append(select,button,remove)
-    $("rows").append(line)
-  })
+function openWheel(preview=false,returnToPanel=false){
+  if(wheel)return closeWheel()
+  if(!preview&&!connected())return notice("请先加入语音频道")
+  if(!catalog||!library.length)return notice("音效列表为空，请在音效板中添加音效")
+  endDemo()
+  const session=++sequence
+  wheel={session,preview,broadcast,returnToPanel,buttons:0,...pageOf(library,page)}
+  lastScroll=null
+  display("wheel",true,false,{session})
+  wheelTimer=setTimeout(closeWheel,15000)
+  renderWheel();warm()
 }
-function tab(keys) {
-  $("displayTab").setAttribute("aria-pressed",String(!keys))
-  $("keysTab").setAttribute("aria-pressed",String(keys))
-  $("display").hidden=keys
-  $("bindings").hidden=!keys
-  if(keys) {endDemo();renderRows()}
+function turn(dir,source){
+  if(!wheel||wheel.count<2)return
+  const now=performance.now()
+  // A physical notch can arrive both through WM_INPUT and the WebView.
+  if(source!=="key"&&lastScroll&&lastScroll.dir===dir&&lastScroll.source!==source&&now-lastScroll.at<110){
+    lastScroll=null;return
+  }
+  lastScroll={dir,source,at:now}
+  Object.assign(wheel,pageOf(library,wheel.page+dir))
+  page=wheel.page;renderWheel();warm()
 }
-function openPanel(keys) {
-  draft=structuredClone(cfg.rows)
-  if(!draft.length) draft.push({key:"",action:"stop"})
+function control(code){
+  if(!wheel)return
+  if(code===9)return closeWheel()
+  if(code===10||code===11)return turn(code===10?-1:1,"key")
+  if(code===12||code===13)return turn(code===12?-1:1,"raw")
+  if(!Number.isInteger(code)||code<0||code>8||code&&!wheel.slots[code-1])return
+  const action=wheelAction(wheel,code,library,connected(),broadcast)
+  const label=code?wheel.slots[code-1].name:"停止音效"
+  const preview=wheel.preview
+  closeWheel()
+  if(preview){
+    const result="预览 · "+label+"（未播放）"
+    notice(result)
+    if($("panel").open)$("previewResult").textContent=result
+  }
+  else if(action)message(sounds,action)
+}
+function routing(){
+  $("routing").classList.toggle("warn",broadcast)
+  $("routing").textContent=!catalog?"正在读取音效板…":broadcast?"当前播入频道，闭麦时也会发送。可在音效板切换为仅本地。":"当前仅本地播放。可在音效板切换为播入频道。"
+  $("total").textContent=library.length+" 个音效 · "+Math.ceil(library.length/8)+" 页"
+  $("tryWheel").disabled=!library.length
+}
+function keyLabel(key){return key.replace(/Key|Digit/g,"").replace("Numpad","小键盘 ")}
+const record=$("record")
+function endRecord(){
+  recording=false
+  record.textContent=keyLabel(draft)||"录制快捷键"
+}
+$("keys").onclick=()=>{
+  closeWheel();endDemo();draft=cfg.wheel;endRecord()
   $("enabled").checked=cfg.enabled
+  $("previewResult").textContent=""
   $("error").textContent=""
-  tab(keys)
-  $("panel").showModal()
+  routing();$("panel").showModal()
 }
-$("keys").onclick=()=>openPanel(true)
-$("settings").onclick=()=>openPanel(false)
-$("displayTab").onclick=()=>tab(false)
-$("keysTab").onclick=()=>tab(true)
 $("close").onclick=()=>$("panel").close()
-$("panel").onclose=()=>{recording=null;endDemo()}
+$("panel").onclose=endRecord
 $("refresh").onclick=()=>message(sounds,{type:"refresh"})
-$("add").onclick=()=>{
-  draft.push({action:"",key:""})
-  renderRows()
-  $("rows").lastElementChild.scrollIntoView({block:"nearest"})
+$("tryWheel").onclick=()=>{
+  $("panel").close();openWheel(true,true)
+}
+record.onclick=()=>{recording=true;record.textContent="请按组合键…";$("error").textContent=""}
+record.onblur=endRecord
+record.onkeydown=e=>{
+  if(!recording||e.key==="Tab")return
+  e.preventDefault()
+  if(e.key==="Escape"){endRecord();return}
+  if(e.repeat||e.isComposing||["Control","Alt","Shift","AltGraph","Meta"].includes(e.key))return
+  const value=chord(e)
+  if(!value){$("error").textContent="请使用功能键，或用 Ctrl、Alt 搭配字母或数字。";return}
+  draft=value;endRecord();$("error").textContent=""
+}
+async function register(key,enabled){
+  const ids=await invoke("configure_keys",{keys:enabled?[key]:[]})
+  hotkey=ids[0]
 }
 $("save").onclick=async()=>{
   $("save").disabled=true
   try {
-    const rows=structuredClone(draft).filter(r=>r.key || (r.action && r.action!=="stop"))
     const enabled=$("enabled").checked
-    if(enabled && !rows.length) throw Error("请先录制快捷键")
-    await applyRows(rows,enabled)
-    cfg.enabled=enabled;cfg.rows=rows
-    save();warm();$("panel").close()
-    notice(enabled?"已应用 "+rows.length+" 个快捷键":"已停用全局快捷键")
-  } catch(err) {$("error").textContent=String(err)}
-  finally {$("save").disabled=false}
+    await register(draft,enabled)
+    cfg.wheel=draft;cfg.enabled=enabled
+    save();showStatus();warm();$("panel").close()
+    notice(enabled?"按 "+keyLabel(cfg.wheel)+" 呼出音效轮盘":"已停用轮盘快捷键")
+  }catch(e){$("error").textContent=String(e)}
+  finally{$("save").disabled=false}
 }
-async function initKeys() {
-  await window.__TAURI__.event.listen("shortcut",({payload})=>{
-    const row=shortcuts.get(payload)
-    if(!row) return
-    if(recording) return assign(recording,row.key)
-    if(row.action==="stop") return message(sounds,{type:"stop"})
-    if($("panel").open || !connected() || !catalog) return
-    if(!library.some(item=>item.key===row.action)) return notice("绑定的音效已失效，请重新选择")
-    message(sounds,{type:"play",key:row.action})
+async function initKeys(){
+  const {listen}=window.__TAURI__.event
+  await listen("wheel-inputs",({payload:[id,buttons,raw]})=>{
+    if(wheel?.session!==id)return
+    Object.assign(wheel,{buttons,raw});renderWheel()
   })
-  await applyRows(cfg.rows,cfg.enabled)
+  await listen("wheel-control",({payload:[id,code]})=>{if(wheel?.session===id)control(code)})
+  await listen("shortcut",({payload})=>{
+    if(payload!==hotkey)return
+    if(recording){draft=cfg.wheel;endRecord();return}
+    if(!$("panel").open)openWheel(!connected())
+  })
+  await register(cfg.wheel,cfg.enabled);showStatus()
 }
-updateControls()
-initKeys().catch(e=>notice("快捷键未生效 "+e))
+setupOverlay()
+initKeys().catch(err=>notice("轮盘快捷键未生效 "+err))
 $("site").onload=connect
 $("site").src=origin+"/"
 window.addEventListener("pagehide",()=>{
-  for(const port of [voice,lyrics,sounds]) disconnect(port)
+  closeWheel()
+  for(const port of [voice,lyrics,sounds])disconnect(port)
   layers.postMessage({kind:"voice",frame:null})
   layers.postMessage({kind:"lyrics",options:null})
 })

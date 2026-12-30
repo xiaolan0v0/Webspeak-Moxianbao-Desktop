@@ -1,0 +1,67 @@
+const bus=new BroadcastChannel("mxb.desktop.v1")
+const $=id=>document.getElementById(id)
+let current=null,expiry
+const slots=[]
+function input(code){
+  if(current)bus.postMessage({kind:"wheel-input",session:current.session,page:current.page,code})
+}
+function point(index,r,offset=0){
+  const angle=(index*45+offset-90)*Math.PI/180
+  return [240+r*Math.cos(angle),240+r*Math.sin(angle)]
+}
+function create(index){
+  const path=document.createElementNS("http://www.w3.org/2000/svg","path")
+  const p=(r,offset)=>point(index,r,offset).join(" ")
+  path.setAttribute("d","M"+p(233,-22)+" A233 233 0 0 1 "+p(233,22)+" L"+p(101,21.4)+" A101 101 0 0 0 "+p(101,-21.4)+" Z")
+  $("wedges").append(path)
+  const el=document.createElement("button")
+  el.className="slot"
+  const [x,y]=point(index,164)
+  Object.assign(el.style,{left:x/4.8+"%",top:y/4.8+"%"})
+  const key=document.createElement("kbd"),label=document.createElement("span"),source=document.createElement("small")
+  el.append(key,label,source);$("slots").append(el)
+  for(const area of [el,path]){
+    area.onpointerenter=()=>highlight(index)
+    area.onpointerleave=()=>highlight(-1)
+    area.onclick=()=>{if(!el.disabled)input(index+1)}
+  }
+  return {el,path,key,label,source}
+}
+function highlight(index){
+  slots.forEach(({el,path},i)=>{
+    const active=index===i&&!el.disabled
+    path.classList.toggle("active",active);el.classList.toggle("active",active)
+  })
+  $("name").textContent=current?.slots[index]?.name||"魔仙堡"
+}
+for(let i=0;i<8;i++)slots.push(create(i))
+function paint(state){
+  current=state;document.body.hidden=!state
+  clearTimeout(expiry)
+  if(!state)return
+  expiry=setTimeout(()=>{document.body.hidden=true;input(9)},15500)
+  const {slots:items,buttons,count,page,preview,broadcast}=state
+  $("route").textContent=preview?"预览 · 静音":broadcast?"播入频道":"仅本地"
+  $("route").classList.toggle("warn",!preview&&broadcast)
+  $("page").textContent=(page+1)+" / "+count
+  $("prev").disabled=$("next").disabled=count<2
+  $("stop").querySelector("kbd").hidden=!(buttons&1)
+  slots.forEach(({el,path,key,label,source},i)=>{
+    const item=items[i],local=item?.key.startsWith("local:")
+    el.disabled=!item
+    key.textContent=item?(buttons&(1<<(i+1))?i+1:"·"):"—"
+    label.textContent=item?.name||""
+    source.textContent=!item?"":local?"本地":"服务器"
+    el.classList.toggle("local",!!local)
+    path.classList.toggle("empty",!item)
+    el.setAttribute("aria-label",item?String(i+1)+" "+item.name:"空位")
+  })
+  highlight(slots.findIndex(({el,path})=>el.matches(":hover")||path.matches(":hover")))
+}
+$("stop").onclick=()=>input(0)
+$("prev").onclick=()=>input(10)
+$("next").onclick=()=>input(11)
+window.addEventListener("contextmenu",e=>{e.preventDefault();input(9)})
+window.addEventListener("wheel",e=>{e.preventDefault();if(e.deltaY)input(e.deltaY<0?12:13)},{passive:false})
+bus.onmessage=({data})=>{if(data.kind==="wheel")paint(data.state)}
+bus.postMessage({ready:"wheel"})

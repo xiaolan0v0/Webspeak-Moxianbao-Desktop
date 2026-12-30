@@ -1,15 +1,15 @@
 use super::{local_page, Profile, MAIN};
 use tauri::{
     webview::NewWindowResponse, Manager, PhysicalPosition, PhysicalSize, Webview, WebviewUrl,
-    WebviewWindowBuilder,
+    WebviewWindow, WebviewWindowBuilder,
 };
 
 fn place(start: i32, space: u32, size: u32, percent: u8) -> i32 {
     start + (f64::from(space.saturating_sub(size)) * f64::from(percent) / 100.).round() as i32
 }
 
-// Only the bundled parent window can request one of these two fixed local pages.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_layer(
     webview: Webview,
     kind: String,
@@ -17,57 +17,85 @@ pub async fn set_layer(
     locked: bool,
     x: u8,
     y: u8,
+    expanded: Option<bool>,
+    blur: Option<u8>,
+    session: Option<u32>,
 ) -> Result<(), String> {
-    if webview.label() != MAIN || x > 100 || y > 100 || !matches!(kind.as_str(), "voice" | "lyrics")
+    if webview.label() != MAIN
+        || x > 100
+        || y > 100
+        || blur.unwrap_or_default() > 2
+        || !matches!(kind.as_str(), "voice" | "lyrics" | "wheel")
+        || (kind == "wheel" && visible && session.is_none())
     {
         return Err("无效窗口请求".into());
     }
-    update(&webview, &kind, visible, locked, x, y).map_err(|e| e.to_string())
+    let options = Layout {
+        visible,
+        locked,
+        x,
+        y,
+        expanded: expanded.unwrap_or_default() && !locked,
+        blur: blur.unwrap_or_default(),
+        session,
+    };
+    update(&webview, &kind, options).map_err(|e| e.to_string())
 }
-
-fn update(
-    webview: &Webview,
-    kind: &str,
+struct Layout {
     visible: bool,
     locked: bool,
     x: u8,
     y: u8,
-) -> tauri::Result<()> {
+    expanded: bool,
+    blur: u8,
+    session: Option<u32>,
+}
+
+fn update(webview: &Webview, kind: &str, opts: Layout) -> tauri::Result<()> {
     let app = webview.app_handle();
     let prior = app.get_webview_window(kind);
-    if !visible {
+    let wheel = kind == "wheel";
+    let voice = kind == "voice";
+    if !opts.visible {
         if let Some(w) = prior {
-            w.hide()?;
+            #[cfg(windows)]
+            if wheel {
+                super::wheel::attach(&w, None)?;
+            }
+            visibility(&w, false)?;
         }
         return Ok(());
     }
-    let voice = kind == "voice";
     let main = app
         .get_webview_window(MAIN)
         .ok_or(tauri::Error::WindowNotFound)?;
-    let Some(monitor) = main.current_monitor()?.or(app.primary_monitor()?) else {
-        return Err(tauri::Error::WindowNotFound);
+    let target = if voice {
+        app.primary_monitor()?
+    } else if wheel {
+        let p = main.cursor_position()?;
+        main.monitor_from_point(p.x, p.y)?
+    } else {
+        main.current_monitor()?
     };
+    let monitor = target
+        .or(app.primary_monitor()?)
+        .ok_or(tauri::Error::WindowNotFound)?;
     let area = monitor.work_area();
     let scale = monitor.scale_factor();
-    let width = (((if voice { 246. } else { 840. }) * scale) as u32).min(area.size.width);
-    let height = (((if voice { 326. } else { 164. }) * scale) as u32).min(area.size.height);
-    let pos = PhysicalPosition::new(
-        place(area.position.x, area.size.width, width, x),
-        place(area.position.y, area.size.height, height, y),
-    );
+    let px = |v: f64| (v * scale).round() as u32;
     let created = prior.is_none();
-    let w = if let Some(win) = prior {
-        win
+    let w = if let Some(w) = prior {
+        w
     } else {
         let path = format!("/{kind}.html");
+        let title = match kind {
+            "voice" => "语音覆盖层",
+            "wheel" => "音效轮盘",
+            _ => "桌面歌词",
+        };
         WebviewWindowBuilder::new(app, kind, WebviewUrl::App(format!("{kind}.html").into()))
             .data_directory(app.state::<Profile>().0.clone())
-            .title(if voice {
-                "魔仙堡 · 语音覆盖层"
-            } else {
-                "魔仙堡 · 桌面歌词"
-            })
+            .title(format!("魔仙堡 · {title}"))
             .transparent(true)
             .decorations(false)
             .shadow(false)
@@ -75,24 +103,130 @@ fn update(
             .skip_taskbar(true)
             .visible(false)
             .focused(false)
-            .focusable(!voice)
+            .focusable(false)
             .resizable(false)
             .closable(false)
             .on_navigation(move |url| local_page(url, &path))
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .build()?
     };
-    if voice || created || !w.is_visible()? {
-        w.set_size(PhysicalSize::new(width, height))?;
-        w.set_position(pos)?;
+    if wheel {
+        let extent = monitor.size();
+        let dim = px(580.).min(extent.width).min(extent.height);
+        let start = monitor.position();
+        w.set_size(PhysicalSize::new(dim, dim))?;
+        w.set_position(PhysicalPosition::new(
+            place(start.x, extent.width, dim, 50),
+            place(start.y, extent.height, dim, 50),
+        ))?;
+    } else if voice {
+        let width = px(220.).min(area.size.width);
+        let height = px(268.).min(area.size.height);
+        let pos = PhysicalPosition::new(
+            place(area.position.x, area.size.width, width, opts.x),
+            place(area.position.y, area.size.height, height, opts.y),
+        );
+        let size = PhysicalSize::new(width, height);
+        if w.outer_size()? != size {
+            w.set_size(size)?
+        }
+        if w.outer_position()? != pos {
+            w.set_position(pos)?
+        }
+    } else {
+        if created {
+            let width = px(960.).min(area.size.width.saturating_sub(px(32.)).max(1));
+            w.set_size(PhysicalSize::new(width, px(208.)))?;
+            w.set_position(PhysicalPosition::new(
+                place(area.position.x, area.size.width, width, 50),
+                area.position.y + area.size.height.saturating_sub(px(240.)) as i32,
+            ))?;
+        }
+        lyric_layout(&w, &opts)?;
     }
-    w.set_ignore_cursor_events(voice || locked)?;
+    w.set_ignore_cursor_events(voice || (!wheel && opts.locked))?;
     if !w.is_visible()? {
-        w.show()?;
+        visibility(&w, true)?
+    }
+    #[cfg(windows)]
+    if wheel {
+        super::wheel::attach(&w, opts.session)?;
     }
     Ok(())
 }
 
+// Tao's normal show() can activate a window again after its first display.
+// On Windows all three layers use the same non-activating show/hide path.
+#[cfg(windows)]
+fn visibility(w: &WebviewWindow, visible: bool) -> tauri::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let handle = w.hwnd()?.0 as usize;
+    w.run_on_main_thread(move || unsafe {
+        let flags = if visible {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW | SWP_NOZORDER
+        };
+        SetWindowPos(
+            handle as _,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | flags,
+        );
+    })
+}
+#[cfg(not(windows))]
+fn visibility(w: &WebviewWindow, visible: bool) -> tauri::Result<()> {
+    if visible {
+        w.show()
+    } else {
+        w.hide()
+    }
+}
+
+fn lyric_layout(w: &WebviewWindow, opts: &Layout) -> tauri::Result<()> {
+    let frosted = opts.blur > 0 && !opts.expanded;
+    let logical = if opts.expanded {
+        480.
+    } else if frosted {
+        152.
+    } else {
+        208.
+    };
+    if let Some(monitor) = w.current_monitor()? {
+        let area = monitor.work_area();
+        let height = ((logical * w.scale_factor()?).round() as u32).min(area.size.height);
+        let size = w.outer_size()?;
+        let pos = w.outer_position()?;
+        if size.height != height {
+            let top = (pos.y + size.height as i32 - height as i32).clamp(
+                area.position.y,
+                area.position.y + (area.size.height - height) as i32,
+            );
+            w.set_size(PhysicalSize::new(size.width, height))?;
+            w.set_position(PhysicalPosition::new(pos.x, top))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tauri::window::{Effect, EffectsBuilder};
+        let effect = frosted.then(|| {
+            EffectsBuilder::new()
+                .effect(if opts.blur == 1 {
+                    Effect::Blur
+                } else {
+                    Effect::Acrylic
+                })
+                .build()
+        });
+        // Tint, stroke and shadow remain available on systems without native blur.
+        let _ = w.set_effects(effect);
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     #[test]

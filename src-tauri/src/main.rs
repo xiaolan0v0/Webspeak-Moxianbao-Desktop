@@ -4,6 +4,8 @@ mod desktop;
 mod keys;
 #[cfg(all(test, windows))]
 mod native_test;
+#[cfg(windows)]
+mod wheel;
 
 use std::{
     fs, io,

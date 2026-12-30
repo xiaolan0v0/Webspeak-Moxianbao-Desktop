@@ -46,7 +46,7 @@ fn probe(app: &AppHandle) {
     wait_for(
         app,
         MAIN,
-        "document.querySelector('#rows select')?.options.length > 2",
+        "parseInt(document.querySelector('#total')?.textContent)>8",
     );
     main.eval(
         r#"
@@ -64,7 +64,7 @@ fn probe(app: &AppHandle) {
     wait_for(app, MAIN, "window.keysVerified===true");
     main.eval(
         r#"
-        const capture=document.querySelector('#rows .shortcut');
+        const capture=document.querySelector('#record');
         capture.click();
         capture.dispatchEvent(new KeyboardEvent('keydown',{
           key:'F10', ctrlKey:true, altKey:true, shiftKey:true, bubbles:true
@@ -75,18 +75,106 @@ fn probe(app: &AppHandle) {
     wait_for(
         app,
         MAIN,
-        "document.querySelector('#rows .shortcut')?.textContent==='Ctrl+Alt+Shift+F10'",
+        "document.querySelector('#record')?.textContent==='Ctrl+Alt+Shift+F10'",
     );
-    main.eval(
-        "document.getElementById('displayTab').click();document.getElementById('preview').click()",
-    )
-    .unwrap();
+    // Test the non-activating wheel above a borderless full-screen WebView.
+    main.show().unwrap();
+    main.set_fullscreen(true).unwrap();
+    main.set_focus().unwrap();
+    wait_for(
+        app,
+        MAIN,
+        "document.hasFocus() && window.innerHeight>=screen.height-1",
+    );
+    let foreground =
+        || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    // WebView2 can report DOM focus before Windows has committed the full-screen
+    // transition. Only start the no-activation test once both agree.
+    let start = Instant::now();
+    let target = main.hwnd().unwrap().0;
+    while foreground() != target && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        foreground(),
+        main.hwnd().unwrap().0,
+        "测试前全屏窗口应位于前台"
+    );
+    main.eval("document.getElementById('tryWheel').click()")
+        .unwrap();
+    wait_for(app,"wheel","document.querySelectorAll('.slot:not(:disabled)').length===8 && !document.body.hidden && document.getElementById('route').textContent.includes('预览')");
+    let wheel = app.get_webview_window("wheel").unwrap();
+    assert!(wheel.is_visible().unwrap());
+    assert!(main.is_fullscreen().unwrap());
+    assert_eq!(
+        foreground(),
+        main.hwnd().unwrap().0,
+        "轮盘不应使全屏窗口失焦，轮盘 {:?}",
+        wheel.hwnd().unwrap()
+    );
+    assert_eq!(read(&main, "document.hasFocus()"), "true");
+    wait_for(
+        app,
+        "wheel",
+        "document.querySelectorAll('.slot kbd')[0].textContent==='1'",
+    );
+    wheel
+        .eval("window.dispatchEvent(new WheelEvent('wheel',{deltaY:100}))")
+        .unwrap();
+    wait_for(
+        app,
+        "wheel",
+        "document.getElementById('page').textContent.startsWith('2 /')",
+    );
+    wheel
+        .eval("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-100}))")
+        .unwrap();
+    wait_for(
+        app,
+        "wheel",
+        "document.getElementById('page').textContent.startsWith('1 /')",
+    );
+    wheel
+        .eval("document.querySelector('.slot').click()")
+        .unwrap();
+    wait_for(
+        app,
+        MAIN,
+        "document.getElementById('notice').textContent.includes('未播放')",
+    );
+    wait_for(app, "wheel", "document.body.hidden");
+    main.eval("document.getElementById('tryWheel').click()")
+        .unwrap();
+    wait_for(
+        app,
+        "wheel",
+        "!document.body.hidden && document.querySelector('.slot kbd').textContent==='1'",
+    );
+    assert_eq!(
+        foreground(),
+        main.hwnd().unwrap().0,
+        "再次呼出轮盘时全屏窗口应保持前台"
+    );
+    wheel
+        .eval("document.getElementById('stop').click()")
+        .unwrap();
+    wait_for(app, "wheel", "document.body.hidden");
+    main.set_fullscreen(false).unwrap();
+    main.eval("document.getElementById('panel').close()")
+        .unwrap();
+    main.eval("document.getElementById('preview').click()")
+        .unwrap();
     wait_for(
         app,
         "voice",
         "document.querySelectorAll('.member').length===2 && !document.body.hidden",
     );
     wait_for(app,"lyrics","document.getElementById('line')?.textContent==='在魔仙堡，听见彼此' && !document.body.hidden");
+    wait_for(
+        app,
+        "lyrics",
+        "document.getElementById('toolbar').shadowRoot?.querySelectorAll('.bar button').length===3",
+    );
     main.minimize().unwrap();
     assert!(app
         .get_webview_window("voice")
@@ -102,6 +190,17 @@ fn probe(app: &AppHandle) {
         .unwrap();
     wait_for(app, "voice", "document.body.hidden");
     wait_for(app, "lyrics", "document.body.hidden");
+    if std::env::var_os("MXB_CHECK_UI").is_some() {
+        main.set_title("魔仙堡 · 轮盘交互测试").unwrap();
+        main.unminimize().unwrap();
+        main.set_focus().unwrap();
+        for _ in 0..240 {
+            if app.get_webview_window(MAIN).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
 }
 
 #[test]

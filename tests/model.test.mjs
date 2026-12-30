@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import {chord, validateBindings, lines,readTrack,readClock,roster} from "../ui/model.mjs"
+import {chord, settings, lines,readTrack,readClock,roster,placement,pageOf,wheelAction} from "../ui/model.mjs"
 
 test("key capture uses physical keys and rejects plain typing and reserved combinations",()=>{
   assert.equal(chord({code:"KeyA",ctrlKey:true,shiftKey:true}),"Ctrl+Shift+KeyA")
@@ -17,12 +17,32 @@ test("key capture supports Windows input without a physical scan code",()=>{
   assert.equal(chord({code:"KeyQ",key:"a",ctrlKey:true}),"Ctrl+KeyQ")
   for(const event of [{key:"F12"},{keyCode:123},{key:"F4",altKey:true},{key:"字",isComposing:true,ctrlKey:true},{key:"4"},{code:"Space",keyCode:119}]) assert.equal(chord(event),null)
 })
-test("stable sound IDs, stop and duplicate rejection",()=>{
-  const rows=[{key:"Ctrl+Digit1",action:"server:uwu_102"},{key:"Alt+KeyX",action:"local:loc_12"},{key:"F8",action:"stop"}]
-  assert.deepEqual(validateBindings(rows),["Ctrl+Digit1","Alt+KeyX","F8"])
-  assert.throws(()=>validateBindings([...rows,rows[0]]))
-  assert.throws(()=>validateBindings([{key:"F8",action:"lib:track"}]))
-  assert.throws(()=>validateBindings([{key:"",action:"stop"}]))
+test("migration retains overlay settings without registering direct-play keys",()=>{
+  const s=settings({x:71,mode:"speakers",bot:true,enabled:true,rows:[{key:"F9",action:"server:uwu_102"}]})
+  assert.deepEqual(s,{x:71,y:50,mode:"speakers",bot:true,self:false,enabled:false,wheel:"F8"})
+  assert.deepEqual(settings({mode:"unknown",x:NaN,y:-2}),settings())
+  assert.equal(settings({enabled:true,wheel:"Ctrl+KeyR"}).enabled,true)
+})
+test("wheel wraps in both directions and empty slots never play",()=>{
+  const list=Array.from({length:17},(_,i)=>({key:"server:"+i}))
+  assert.deepEqual(pageOf(list,-1),{count:3,page:2,slots:list.slice(16)})
+  assert.equal(pageOf(list,3).page,0)
+  assert.deepEqual(pageOf([],8),{count:1,page:0,slots:[]})
+  assert.equal(wheelAction({...pageOf(list,2),broadcast:true},2,list,true,true),null)
+})
+test("selection respects page, route, preview, deleted sounds and disconnect",()=>{
+  const list=[{key:"server:bot"},{key:"local:loc_12"}]
+  const state={...pageOf(list,0),broadcast:false}
+  assert.deepEqual(wheelAction(state,2,list,true,false),{type:"play",key:"local:loc_12"})
+  assert.deepEqual(wheelAction(state,0,list,true,false),{type:"stop"})
+  assert.equal(wheelAction(state,1,[],true,false),null)
+  assert.equal(wheelAction(state,1,list,false,false),null)
+  assert.equal(wheelAction(state,1,list,true,true),null)
+  assert.equal(wheelAction({...state,preview:true},1,list,true,false),null)
+})
+test("map drag clamps positions within available space",()=>{
+  assert.deepEqual(placement(-10,212,220,150),{x:0,y:100})
+  assert.deepEqual(placement(110,75,220,150),{x:50,y:50})
 })
 test("only display fields reach the voice window",()=>{
   const m={id:1,name:"小明",uid:"private",speaking:true,muted:true}
@@ -36,7 +56,8 @@ const track=readTrack({trackId:"song",title:"曲名",artist:"歌手",lyrics:[
 ]})
 const clock=readClock({trackId:"song",timestamp:1000,positionMs:0,playing:true},track)
 test("sync uses the same 350ms lead, translations, dual lines and pause",()=>{
-  assert.deepEqual(lines(track,clock,1649,{dual:true}),["曲名","歌手"])
+  assert.deepEqual(lines(track,clock,1649,{dual:true,bilingual:true}),["曲名","歌手"])
+  assert.deepEqual(lines(track,clock,1649,{dual:true}),["曲名","第一句"])
   assert.deepEqual(lines(track,clock,1650,{dual:true,bilingual:true}),["第一句","译文"])
   assert.deepEqual(lines(track,clock,2000,{dual:true}),["第一句","第二句"])
   assert.deepEqual(lines(track,clock,6150,{dual:false}),["第二句",""])
@@ -44,6 +65,6 @@ test("sync uses the same 350ms lead, translations, dual lines and pause",()=>{
 })
 test("stale clocks and mismatched songs never drive lyric updates",()=>{
   assert.equal(readClock({...clock,trackId:"other"},track),null)
-  assert.deepEqual(lines(track,clock,20000,{}),["等待播放",""])
+  assert.deepEqual(lines(track,clock,20000,{}),["",""])
   assert.equal(readTrack({trackId:"id",lyrics:Array(5001)}),null)
 })

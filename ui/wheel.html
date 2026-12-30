@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><title>魔仙堡 · 音效轮盘</title>
+<link rel="stylesheet" href="wheel.css"><script type="module" src="wheel.mjs"></script></head>
+<body hidden>
+  <main aria-label="音效轮盘">
+    <header><b>音效轮盘</b><span id="route"></span></header>
+    <section id="ring">
+      <svg id="dial" viewBox="0 0 480 480" aria-hidden="true">
+        <defs>
+          <linearGradient id="glass" x1="0" y1="0" x2=".3" y2="1">
+            <stop stop-color="#243752"/><stop offset="1" stop-color="#0f192b"/>
+          </linearGradient>
+          <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+            <stop stop-color="#1489dc"/><stop offset="1" stop-color="#5455db"/>
+          </linearGradient>
+        </defs>
+        <circle cx="240" cy="240" r="238" fill="#091321d9" stroke="#b6d5ff66"/>
+        <g id="wedges"></g>
+      </svg>
+      <div id="slots"></div>
+      <div id="center">
+        <small id="name">魔仙堡</small>
+        <button id="stop" aria-label="停止全部音效"><i></i>停止全部<kbd>0</kbd></button>
+        <div class="pages"><button id="prev" aria-label="上一页">‹</button><b id="page"></b><button id="next" aria-label="下一页">›</button></div>
+      </div>
+    </section>
+    <footer>滚轮翻页 <span>·</span> 点击或按 1–8 选择 <span>·</span> 右键或 Esc 收起</footer>
+  </main>
+</body></html>

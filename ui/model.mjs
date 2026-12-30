@@ -24,16 +24,26 @@ export function chord(event) {
   return [ctrlKey && "Ctrl", altKey && "Alt", shiftKey && "Shift", code].filter(Boolean).join("+")
 }
 export const soundKey = key => typeof key === "string" && /^(server|local):[a-zA-Z0-9_-]{1,140}$/.test(key)
-export function validateBindings(rows) {
-  const seen = new Set()
-  if (rows.length > 64) throw Error("最多绑定 64 个快捷键")
-  for (const row of rows) {
-    if (row.action !== "stop" && !soundKey(row.action)) throw Error("请选择音效")
-    if (!row.key) throw Error("请录制快捷键或删除空行")
-    if (seen.has(row.key)) throw Error("快捷键重复 " + row.key)
-    seen.add(row.key)
-  }
-  return rows.map(r => r.key)
+export function settings(saved={}) {
+  const percent=(n,d)=>Number.isInteger(n)&&n>=0&&n<=100?n:d
+  return {mode:["channel","speakers"].includes(saved?.mode)?saved.mode:"off",
+    self:saved?.self===true,bot:saved?.bot===true,x:percent(saved?.x,2),y:percent(saved?.y,50),
+    wheel:typeof saved?.wheel==="string"?saved.wheel:"F8",enabled:saved?.enabled===true&&!!saved?.wheel}
+}
+export function pageOf(items,index) {
+  const count=Math.max(1,Math.ceil(items.length/8))
+  const page=((index%count)+count)%count
+  return {page,count,slots:items.slice(page*8,page*8+8)}
+}
+export function wheelAction(state,slot,library,channel,broadcast) {
+  if(!state||state.preview||!channel||state.broadcast!==broadcast) return null
+  if(slot===0) return {type:"stop"}
+  const key=state.slots[slot-1]?.key
+  return soundKey(key)&&library.some(item=>item.key===key)?{type:"play",key}:null
+}
+export function placement(px,py,width,height) {
+  const ratio=(p,span)=>Math.max(0,Math.min(100,Math.round(p*100/Math.max(1,span))))
+  return {x:ratio(px,width),y:ratio(py,height)}
 }
 
 export function roster(frame) {
@@ -56,9 +66,9 @@ export function readClock(m,track) {
   return {trackId:track.trackId, positionMs:m.positionMs, playing:m.playing, timestamp:m.timestamp}
 }
 export function lines(track, clock, now, options) {
-  if (!track || clock?.trackId !== track.trackId || now-clock.timestamp > 15000) return ["等待播放", ""]
+  if (!track || clock?.trackId !== track.trackId || now-(clock.received??clock.timestamp) >= 18000) return ["",""]
   const time = clock.positionMs + (clock.playing ? Math.max(0,now-clock.timestamp) : 0)
-  if (track.durationMs > 0 && time>=track.durationMs && clock.playing) return ["等待播放",""]
+  if (track.durationMs > 0 && time>=track.durationMs && clock.playing) return ["",""]
   let lo=0, hi=track.lyrics.length
   while(lo<hi) {
     const mid=(lo+hi)>>>1
@@ -66,7 +76,7 @@ export function lines(track, clock, now, options) {
     else hi=mid
   }
   const line=track.lyrics[lo-1]
-  if (!line) return [track.title,options.dual ? track.artist : ""]
+  if (!line) return [track.title,options.dual ? (options.bilingual && track.artist)||track.lyrics[0]?.text||"" : ""]
   const second=(options.bilingual && line.translation) || track.lyrics[lo]?.text || ""
   return [line.text, options.dual ? second : ""]
 }
