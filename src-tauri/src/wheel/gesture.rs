@@ -3,7 +3,7 @@ use std::time::Duration;
 use tauri_plugin_global_shortcut::{Modifiers, Shortcut};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-pub const DELAY: Duration = Duration::from_millis(160);
+pub const DELAY: Duration = Duration::from_millis(90);
 
 #[derive(Debug, PartialEq)]
 pub enum Step {
@@ -128,7 +128,14 @@ mod tests {
             step(false, DELAY - Duration::from_millis(1), true, false, 0),
             Step::Wait
         );
-        assert_eq!(step(false, DELAY, true, false, 0), Step::Open);
+        assert_eq!(
+            step(false, Duration::from_millis(40), false, false, 3),
+            Step::Cancel
+        );
+        assert_eq!(
+            step(false, Duration::from_millis(90), true, false, 0),
+            Step::Open
+        );
         assert_eq!(step(false, DELAY, false, false, 1), Step::Cancel);
         assert_eq!(step(true, DELAY, false, false, 0), Step::Cancel);
         assert_eq!(step(true, DELAY, false, true, 3), Step::Cancel);

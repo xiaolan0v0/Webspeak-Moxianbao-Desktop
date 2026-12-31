@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tauri::WebviewWindow;
 
-fn read(window: &WebviewWindow, script: &str) -> String {
+pub(crate) fn read(window: &WebviewWindow, script: &str) -> String {
     let (tx, rx) = mpsc::channel();
     window
         .eval_with_callback(script, move |json| {
@@ -14,7 +14,7 @@ fn read(window: &WebviewWindow, script: &str) -> String {
     rx.recv_timeout(Duration::from_secs(4)).unwrap()
 }
 
-fn wait_for(app: &AppHandle, label: &str, script: &str) {
+pub(crate) fn wait_for(app: &AppHandle, label: &str, script: &str) {
     let start = Instant::now();
     loop {
         if let Some(window) = app.get_webview_window(label) {
@@ -275,6 +275,10 @@ fn probe(app: &AppHandle) {
 #[test]
 #[ignore = "Requires Windows, WebView2 and the deployed Moxianbao home page"]
 fn desktop_channels_and_windows() {
+    run(probe, None);
+}
+
+pub(crate) fn run(probe: fn(&AppHandle), fixture: Option<&'static str>) {
     let app = tauri::Builder::default()
         .any_thread()
         .plugin(keys::plugin())
@@ -283,12 +287,31 @@ fn desktop_channels_and_windows() {
             keys::configure_keys,
             desktop::set_layer
         ])
-        .setup(|app| {
-            let profile = std::env::current_exe()?.with_file_name("integration-profile");
+        .setup(move |app| {
+            let folder = if fixture.is_some() {
+                "wheel-test-profile"
+            } else {
+                "integration-profile"
+            };
+            let profile = std::env::current_exe()?.with_file_name(folder);
             writable(&profile)?;
             app.manage(Profile(profile.clone()));
-            WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
-                .data_directory(profile)
+            let mut main =
+                WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()));
+            if let Some(source) = fixture {
+                main = main.on_web_resource_request(move |request, response| {
+                    if request.uri().path() == "/shell.mjs" {
+                        let original = String::from_utf8_lossy(response.body());
+                        let script = original
+                            .split_once("$(\"site\").onload=connect")
+                            .map(|(shell, _)| format!("{shell}\n{source}"))
+                            .unwrap_or_default();
+                        response.headers_mut().remove("content-length");
+                        *response.body_mut() = script.into_bytes().into();
+                    }
+                });
+            }
+            main.data_directory(profile)
                 .visible(false)
                 .on_navigation(|u| local_page(u, "/index.html"))
                 .build()?;

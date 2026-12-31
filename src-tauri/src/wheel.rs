@@ -1,5 +1,7 @@
 //! Selection shortcuts and mouse input belong to the visible wheel only.
 mod gesture;
+#[cfg(test)]
+mod hold_test;
 use gesture::{Aim, Step, Trigger};
 use std::{
     cell::RefCell,
@@ -42,6 +44,10 @@ fn available(registered: u32) -> u32 {
 }
 
 fn down(key: u16) -> bool {
+    #[cfg(test)]
+    if let Some(pressed) = hold_test::key_state(key) {
+        return pressed;
+    }
     unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
 }
 
@@ -443,7 +449,7 @@ pub fn attach(w: &WebviewWindow, session: u32, shortcut: Option<Shortcut>) -> ta
             delta: 0,
         };
         ACTIVE.with(|slot| slot.replace(Some(state)));
-        if SetTimer(hwnd, ID, 16, None) == 0 {
+        if SetTimer(hwnd, ID, USER_TIMER_MINIMUM, None) == 0 {
             stop(hwnd, true);
             return;
         }
