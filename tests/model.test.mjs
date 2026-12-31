@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import {chord, settings, lines,readTrack,readClock,roster,placement,pageOf,wheelAction,wheelDigit} from "../ui/model.mjs"
+import {chord, settings, lines,readTrack,readClock,roster,placement,pageOf,wheelAction,wheelDigit,releaseSlot} from "../ui/model.mjs"
 
 test("key capture uses physical keys and rejects plain typing and reserved combinations",()=>{
   assert.equal(chord({code:"KeyA",ctrlKey:true,shiftKey:true}),"Ctrl+Shift+KeyA")
@@ -46,7 +46,7 @@ test("wheel wraps in both directions and empty slots never play",()=>{
   assert.deepEqual(pageOf([],8),{count:1,page:0,slots:[]})
   assert.equal(wheelAction({...pageOf(list,2),broadcast:true},2,list,true,true),null)
 })
-test("wheel digits select the current page on either keyboard after releasing Alt+1",()=>{
+test("manual preview accepts plain digits on either keyboard",()=>{
   const list=Array.from({length:16},(_,i)=>({key:"server:"+i}))
   const state={...pageOf(list,1),broadcast:false}
   for(const prefix of ["Digit","Numpad"]){
@@ -63,6 +63,21 @@ test("wheel digits select the current page on either keyboard after releasing Al
   }
   assert.equal(wheelDigit({code:"Numpad1",key:"End"}),null)
   assert.equal(wheelDigit({code:"F1",key:"F1"}),null)
+})
+test("a hold release only commits a valid current slot once, never a stop",()=>{
+  const library=Array.from({length:10},(_,i)=>({key:"server:"+i}))
+  const session=0x80000001
+  const wheel={...pageOf(library,0),hold:true,session,broadcast:true}
+  assert.equal(releaseSlot(wheel,session-1,1),null)
+  assert.equal(releaseSlot({...wheel,hold:false},session,1),null)
+  assert.equal(releaseSlot(null,session,1),null)
+  for(const slot of [0,-1,9,1.5,null])assert.equal(releaseSlot(wheel,session,slot),9)
+  Object.assign(wheel,pageOf(library,1))
+  assert.equal(releaseSlot(wheel,session,3),9)
+  const code=releaseSlot(wheel,session,2)
+  assert.deepEqual(wheelAction(wheel,code,library,true,true),{type:"play",key:"server:9"})
+  assert.equal(wheelAction({...wheel,preview:true},code,library,true,true),null)
+  assert.equal(wheelAction(wheel,code,library,true,false),null)
 })
 test("selection respects page, route, preview, deleted sounds and disconnect",()=>{
   const list=[{key:"server:bot"},{key:"local:loc_12"}]

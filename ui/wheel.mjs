@@ -1,6 +1,6 @@
 const bus=new BroadcastChannel("mxb.desktop.v1")
 const $=id=>document.getElementById(id)
-let current=null,expiry,cached
+let current=null,expiry,cached,aimSession,aimSlot=0
 const slots=[]
 function input(code){
   if(current&&(!current.pending||code===9))bus.postMessage({kind:"wheel-input",session:current.session,page:current.page,code})
@@ -21,9 +21,9 @@ function create(index){
   const key=document.createElement("kbd"),label=document.createElement("span")
   el.append(key,label);$("slots").append(el)
   for(const area of [el,path]){
-    area.onpointerenter=()=>highlight(index)
-    area.onpointerleave=()=>highlight(-1)
-    area.onclick=()=>{if(!el.disabled)input(index+1)}
+    area.onpointerenter=()=>{if(!current?.hold)highlight(index)}
+    area.onpointerleave=()=>{if(!current?.hold)highlight(-1)}
+    area.onclick=()=>{if(!current?.hold&&!el.disabled)input(index+1)}
   }
   return {el,path,key,label}
 }
@@ -32,6 +32,9 @@ function highlight(index){
     const active=index===i&&!el.disabled
     path.classList.toggle("active",active);el.classList.toggle("active",active)
   })
+  const showPointer=current?.hold&&!!current.slots[index]
+  $("pointer").setAttribute("visibility",showPointer?"visible":"hidden")
+  if(showPointer)$("pointer").setAttribute("transform","rotate("+index*45+" 240 240)")
   const name=current?.empty||current?.slots[index]?.name||""
   $("name").textContent=name
   $("name").hidden=!name
@@ -41,6 +44,7 @@ function paint(state){
   current=state;document.body.hidden=!state
   clearTimeout(expiry)
   if(!state)return
+  document.body.classList.toggle("hold",!!state.hold)
   expiry=setTimeout(()=>{document.body.hidden=true;input(9)},15500)
   const {slots:items,buttons,count,page,preview,broadcast}=state
   $("route").textContent=preview?"预览 · 静音":broadcast?"播入频道":"仅本地"
@@ -55,19 +59,24 @@ function paint(state){
     path.classList.toggle("empty",!item)
     el.setAttribute("aria-label",item?String(i+1)+" "+item.name:"空位")
   })
+  if(state.hold)return highlight(aimSession===state.session?aimSlot-1:-1)
   highlight(slots.findIndex(({el,path})=>el.matches(":hover")||path.matches(":hover")))
 }
 $("prev").onclick=()=>input(10)
 $("next").onclick=()=>input(11)
 window.addEventListener("contextmenu",e=>{e.preventDefault();input(9)})
-window.addEventListener("wheel",e=>{e.preventDefault();if(e.deltaY)input(e.deltaY<0?12:13)},{passive:false})
+window.addEventListener("wheel",e=>{e.preventDefault();if(e.deltaY&&!(current?.hold&&current.raw))input(e.deltaY<0?12:13)},{passive:false})
 bus.onmessage=({data})=>{
   if(data.kind==="wheel-cache")cached=data.state
   if(data.kind==="wheel"&&(data.state||current?.session===data.session))paint(data.state)
 }
 const {listen}=window.__TAURI__.event
-await listen("wheel-show",({payload:[session,buttons,raw]})=>{
-  if(cached&&current?.session!==session)paint({...cached,session,buttons,raw,pending:true})
+await listen("wheel-show",({payload:[session,buttons,raw,trigger]})=>{
+  if(cached&&current?.session!==session)paint({...cached,session,buttons,raw,hold:trigger!=null,pending:true})
+})
+await listen("wheel-aim",({payload:[session,slot]})=>{
+  aimSession=session;aimSlot=slot
+  if(current?.hold&&current.session===session)highlight(slot-1)
 })
 await listen("wheel-closed",({payload})=>{if(current?.session===payload)paint(null)})
 bus.postMessage({ready:"wheel"})

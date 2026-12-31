@@ -18,10 +18,15 @@ body {
   stroke: rgb(255 255 255 / 13%);
   stroke-width: .7;
   cursor: pointer;
-  transition: fill .14s ease;
+  transition: fill .075s ease;
 }
 #wedges path.active { fill: rgb(255 255 255 / 22%) }
 #wedges path.empty { cursor: default }
+#pointer { fill: white; pointer-events: none; filter: drop-shadow(0 1px 3px rgb(0 0 0 / 40%)) }
+body.hold, body.hold * { cursor: none }
+body.hold #wedges path, body.hold .slot, body.hold .pages button { pointer-events: none }
+body.hold .pages button { visibility: hidden }
+body.hold #wedges path.active { fill: rgb(255 255 255 / 28%) }
 button { color: inherit; border: none; padding: 0; font: inherit; text-shadow: inherit; cursor: pointer; background: transparent }
 button:disabled { cursor: default }
 #slots { pointer-events: none }
@@ -40,7 +45,7 @@ button:disabled { cursor: default }
   width: 5.1vmin;
   border-radius: 1.5vmin;
   background: rgb(255 255 255 / 14%);
-  transition: color .14s, background-color .14s;
+  transition: color .075s, background-color .075s;
 }
 .slot.active kbd { background: white; color: #121824; text-shadow: none }
 .slot kbd:empty { background: transparent }

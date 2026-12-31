@@ -1,4 +1,6 @@
 //! Selection shortcuts and mouse input belong to the visible wheel only.
+mod gesture;
+use gesture::{Aim, Step, Trigger};
 use std::{
     cell::RefCell,
     mem::size_of,
@@ -7,18 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri_plugin_global_shortcut::Shortcut;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     UI::{
-        Input::{
-            KeyboardAndMouse::{
-                GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_CONTROL,
-                VK_ESCAPE, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2,
-                VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_PRIOR,
-                VK_RWIN, VK_SHIFT,
-            },
-            *,
-        },
+        Input::{KeyboardAndMouse::*, *},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -86,9 +81,9 @@ impl SelectionKeys {
     }
 }
 const TTL: Duration = Duration::from_secs(15);
-// The shell assigns low IDs to previews. Native background sessions use
+// The shell assigns low IDs to previews. Shortcut sessions use
 // the upper half so delayed WebView callbacks cannot close a newer wheel.
-const BACKGROUND: u32 = 1 << 31;
+const NATIVE: u32 = 1 << 31;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 struct Active {
     app: AppHandle,
@@ -97,7 +92,13 @@ struct Active {
     previous: Option<RAWINPUTDEVICE>,
     registered: u32,
     selection: SelectionKeys,
-    deadline: Instant,
+    start: Instant,
+    visible: bool,
+    trigger: Option<Trigger>,
+    aim: Aim,
+    sent: u8,
+    cursor: Option<POINT>,
+    relative: bool,
     delta: i32,
 }
 thread_local! {static ACTIVE:RefCell<Option<Active>>=const{RefCell::new(None)};}
@@ -111,25 +112,9 @@ fn emit(state: &Active, code: i32) {
 }
 
 // Called on the native UI thread, which also owns ACTIVE and the wheel HWND.
-pub fn background_toggle(app: &AppHandle) -> tauri::Result<bool> {
-    let Some(w) = app.get_webview_window("wheel") else {
-        return Ok(false);
-    };
-    let hwnd = w.hwnd()?.0 as HWND;
-    if ACTIVE.with(|slot| slot.borrow().is_some()) {
-        unsafe {
-            stop(hwnd, true);
-        }
-        return Ok(true);
-    }
-    if let Some(main) = app.get_webview_window(super::MAIN) {
-        if unsafe { GetForegroundWindow() } == main.hwnd()?.0 as HWND {
-            return Ok(false);
-        }
-    }
-    let session = BACKGROUND | NEXT.fetch_add(1, Ordering::Relaxed);
-    super::desktop::show_wheel(app, session)?;
-    Ok(true)
+pub fn begin_hold(app: &AppHandle, key: Shortcut) -> tauri::Result<()> {
+    let session = NATIVE | NEXT.fetch_add(1, Ordering::Relaxed);
+    super::desktop::show_wheel(app, session, Some(key))
 }
 
 // Preserve any raw mouse registration already made by the host runtime.
@@ -159,10 +144,8 @@ unsafe fn mouse(hwnd: HWND) -> Option<RAWINPUTDEVICE> {
     (RegisterRawInputDevices(&request, 1, size) != 0).then_some(old)
 }
 
-unsafe fn stop(hwnd: HWND, notify: bool) {
-    let Some(state) = ACTIVE.with(|slot| slot.take()) else {
-        return;
-    };
+unsafe fn detach(hwnd: HWND) -> Option<Active> {
+    let state = ACTIVE.with(|slot| slot.take())?;
     KillTimer(hwnd, ID);
     for i in 0..KEYS.len() {
         if state.registered & (1 << i) != 0 {
@@ -173,7 +156,14 @@ unsafe fn stop(hwnd: HWND, notify: bool) {
         RegisterRawInputDevices(&previous, 1, size_of::<RAWINPUTDEVICE>() as u32);
     }
     RemoveWindowSubclass(hwnd, Some(messages), ID);
-    if notify {
+    Some(state)
+}
+
+unsafe fn stop(hwnd: HWND, notify: bool) {
+    let Some(state) = detach(hwnd) else {
+        return;
+    };
+    if notify && state.visible {
         ShowWindow(hwnd, SW_HIDE);
         emit(&state, 9);
     }
@@ -185,6 +175,141 @@ fn steps(remainder: &mut i32, delta: i16) -> i32 {
     *remainder %= 120;
     ticks
 }
+fn modifiers() -> u32 {
+    let mut mods = 0;
+    for (key, flag) in [
+        (VK_MENU, MOD_ALT),
+        (VK_CONTROL, MOD_CONTROL),
+        (VK_SHIFT, MOD_SHIFT),
+        (VK_LWIN, MOD_WIN),
+        (VK_RWIN, MOD_WIN),
+    ] {
+        if down(key) {
+            mods |= flag;
+        }
+    }
+    mods
+}
+
+// Keep a manual settings preview clickable. Only a held shortcut drives the
+// virtual pointer. Both paths use the same native, non-activating window.
+fn select(state: &mut Active, code: i32) {
+    if state.trigger.is_some() && (1..=8).contains(&code) {
+        state.aim.select(code as u8);
+        highlight(state);
+    } else {
+        emit(state, code);
+    }
+}
+
+fn highlight(state: &mut Active) {
+    if state.sent != state.aim.slot {
+        state.sent = state.aim.slot;
+        let _ = state
+            .app
+            .emit_to("wheel", "wheel-aim", (state.session, state.sent));
+    }
+}
+
+fn cursor() -> Option<POINT> {
+    let mut point = POINT::default();
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
+}
+
+fn valid_focus(state: &Active, hwnd: HWND) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.is_null() && (fg == state.foreground || fg == hwnd)
+}
+
+unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
+    let elapsed = st.start.elapsed();
+    let cancelled =
+        elapsed >= TTL || !valid_focus(st, hwnd) || (st.visible && IsWindowVisible(hwnd) == 0);
+    if cancelled {
+        return Step::Cancel;
+    }
+    let mods = modifiers();
+    if let Some(trigger) = st.trigger {
+        // Absolute pointing devices and environments without Raw Input can
+        // still use deltas from their starting desktop cursor position.
+        if st.visible && !st.relative {
+            if let Some(p) = cursor() {
+                if let Some(old) = st.cursor.replace(p) {
+                    st.aim.motion(p.x - old.x, p.y - old.y);
+                }
+            }
+        }
+        let held = trigger.held(down(trigger.key), mods);
+        let cancel = down(VK_ESCAPE) || down(VK_RBUTTON) || down(VK_TAB) || (mods & MOD_WIN != 0);
+        let step = gesture::step(st.visible, elapsed, held, cancel, st.aim.slot);
+        if step != Step::Wait || !st.visible {
+            return step;
+        }
+    }
+    // Keep WM_HOTKEY for short taps and sample edges for missed messages.
+    let pressed = digits(st.registered);
+    let extra = mods != st.trigger.map_or(0, |t| t.mods);
+    if let Some(code) = st.selection.sample(pressed, extra) {
+        select(st, code);
+    }
+    highlight(st);
+    Step::Wait
+}
+
+unsafe fn show(hwnd: HWND) {
+    let inputs = ACTIVE.with(|slot| {
+        let mut active = slot.borrow_mut();
+        let st = active.as_mut()?;
+        st.previous = mouse(hwnd);
+        st.cursor = cursor();
+        let mods = st.trigger.map_or(0, |t| t.mods);
+        for (i, &key) in KEYS.iter().enumerate() {
+            // Never compete with the opener (especially the 1 in Alt+1).
+            if st.trigger.is_some_and(|trigger| trigger.key == key) {
+                continue;
+            }
+            if RegisterHotKey(hwnd, (ID + i) as i32, MOD_NOREPEAT | mods, u32::from(key)) != 0 {
+                st.registered |= 1 << i;
+            }
+        }
+        st.selection.held = digits(st.registered);
+        st.visible = true;
+        st.start = Instant::now();
+        Some((
+            st.app.clone(),
+            (
+                st.session,
+                available(st.registered),
+                st.previous.is_some(),
+                st.trigger.map(|t| t.id),
+            ),
+        ))
+    });
+    let Some((app, inputs)) = inputs else {
+        return;
+    };
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    if SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    ) == 0
+    {
+        stop(hwnd, true);
+        return;
+    }
+    if inputs.0 & NATIVE != 0 {
+        let _ = app.emit_to("wheel", "wheel-show", inputs);
+    }
+    let _ = app.emit_to("main", "wheel-inputs", inputs);
+}
+
 unsafe extern "system" fn messages(
     hwnd: HWND,
     msg: u32,
@@ -195,35 +320,20 @@ unsafe extern "system" fn messages(
 ) -> LRESULT {
     match msg {
         WM_TIMER if wp == ID => {
-            let expired = ACTIVE.with(|s| {
-                s.borrow_mut().as_mut().is_some_and(|st| {
-                    let fg = GetForegroundWindow();
-                    // Windows briefly reports a null HWND during an Alt+Tab.
-                    if st.foreground.is_null() && fg != hwnd {
-                        st.foreground = fg;
+            let step = ACTIVE.with(|s| s.borrow_mut().as_mut().map(|st| tick(hwnd, st)));
+            match step {
+                Some(Step::Open) => show(hwnd),
+                Some(Step::Release(slot)) => {
+                    // Take the session first, so a delayed notification or a
+                    // second key-up cannot play the sound a second time.
+                    if let Some(st) = detach(hwnd) {
+                        ShowWindow(hwnd, SW_HIDE);
+                        let _ = st.app.emit_to("wheel", "wheel-closed", st.session);
+                        let _ = st.app.emit_to("main", "wheel-release", (st.session, slot));
                     }
-                    if Instant::now() >= st.deadline
-                        || IsWindowVisible(hwnd) == 0
-                        || (!fg.is_null() && fg != st.foreground && fg != hwnd)
-                    {
-                        return true;
-                    }
-                    // Keep WM_HOTKEY for short taps. Some foreground apps swallow
-                    // the notification, so also check digit edges while visible.
-                    let pressed = digits(st.registered);
-                    let modified = fg.is_null()
-                        || (pressed != 0
-                            && [VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
-                                .into_iter()
-                                .any(down));
-                    if let Some(code) = st.selection.sample(pressed, modified) {
-                        emit(st, code);
-                    }
-                    false
-                })
-            });
-            if expired {
-                stop(hwnd, true)
+                }
+                Some(Step::Cancel) => stop(hwnd, true),
+                _ => {}
             }
             return 0;
         }
@@ -235,9 +345,9 @@ unsafe extern "system" fn messages(
             ACTIVE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     let index = wp - ID;
-                    if st.registered & (1 << index) != 0 {
+                    if st.registered & (1 << index) != 0 && valid_focus(st, hwnd) {
                         if let Some(code) = st.selection.hotkey(index) {
-                            emit(st, code);
+                            select(st, code);
                         }
                     }
                 }
@@ -255,12 +365,27 @@ unsafe extern "system" fn messages(
                 size_of::<RAWINPUTHEADER>() as u32,
             );
             if n != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
-                let button = raw.data.mouse.Anonymous.Anonymous;
-                if u32::from(button.usButtonFlags) & RI_MOUSE_WHEEL != 0 {
+                let mouse = raw.data.mouse;
+                let button = mouse.Anonymous.Anonymous;
+                let flags = u32::from(button.usButtonFlags);
+                if flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
+                    stop(hwnd, true);
+                } else {
                     ACTIVE.with(|s| {
-                        if let Some(st) = s.borrow_mut().as_mut() {
+                        let mut active = s.borrow_mut();
+                        let Some(st) = active.as_mut().filter(|st| st.visible) else {
+                            return;
+                        };
+                        if st.trigger.is_some()
+                            && mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0
+                            && (mouse.lLastX != 0 || mouse.lLastY != 0)
+                        {
+                            st.relative = true;
+                            st.aim.motion(mouse.lLastX, mouse.lLastY);
+                        }
+                        if flags & RI_MOUSE_WHEEL != 0 {
                             let ticks = steps(&mut st.delta, button.usButtonData as i16);
-                            if ticks != 0 {
+                            for _ in 0..ticks.abs() {
                                 emit(st, if ticks > 0 { 12 } else { 13 });
                             }
                         }
@@ -287,63 +412,44 @@ pub fn dismiss(w: &WebviewWindow, session: Option<u32>) -> tauri::Result<()> {
     })
 }
 
-pub fn attach(w: &WebviewWindow, session: u32) -> tauri::Result<()> {
+pub fn attach(w: &WebviewWindow, session: u32, shortcut: Option<Shortcut>) -> tauri::Result<()> {
     let handle = w.hwnd()?.0 as usize;
     let app = w.app_handle().clone();
     w.run_on_main_thread(move || unsafe {
         let hwnd = handle as HWND;
-        stop(hwnd, false);
+        stop(hwnd, true);
+        let trigger = shortcut.and_then(Trigger::new);
+        if shortcut.is_some() && trigger.is_none() {
+            return;
+        }
         if SetWindowSubclass(hwnd, Some(messages), ID, 0) == 0 {
             let _ = app.emit_to("main", "wheel-control", (session, 9));
             return;
         }
-        let mut state = Active {
+        let state = Active {
             app,
             session,
             foreground: GetForegroundWindow(),
-            previous: mouse(hwnd),
+            previous: None,
             registered: 0,
             selection: SelectionKeys::default(),
-            deadline: Instant::now() + TTL,
+            start: Instant::now(),
+            visible: false,
+            trigger,
+            aim: Aim::default(),
+            sent: 0,
+            cursor: None,
+            relative: false,
             delta: 0,
         };
-        for (i, key) in KEYS.iter().enumerate() {
-            if RegisterHotKey(hwnd, (ID + i) as i32, MOD_NOREPEAT, u32::from(*key)) != 0 {
-                state.registered |= 1 << i;
-            }
-        }
-        state.selection.held = digits(state.registered);
-        let inputs = (
-            session,
-            available(state.registered),
-            state.previous.is_some(),
-        );
-        let app = state.app.clone();
         ACTIVE.with(|slot| slot.replace(Some(state)));
         if SetTimer(hwnd, ID, 16, None) == 0 {
             stop(hwnd, true);
             return;
         }
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if trigger.is_none() {
+            show(hwnd);
         }
-        if SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        ) == 0
-        {
-            stop(hwnd, true);
-            return;
-        }
-        if session & BACKGROUND != 0 {
-            let _ = app.emit_to("wheel", "wheel-show", inputs);
-        }
-        let _ = app.emit_to("main", "wheel-inputs", inputs);
     })
 }
 #[cfg(test)]

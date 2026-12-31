@@ -1,5 +1,5 @@
 use std::{collections::HashMap, sync::Mutex};
-use tauri::{Emitter, Manager, Webview, Wry};
+use tauri::{Manager, Webview, Wry};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 #[derive(Default)]
@@ -9,28 +9,20 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
     tauri_plugin_global_shortcut::Builder::new()
         .with_handler(|app: &tauri::AppHandle, key, event| {
             if event.state == ShortcutState::Pressed {
-                pressed(app, key.id());
+                #[cfg(windows)]
+                pressed(app, *key);
             }
         })
         .build()
 }
 
-pub(crate) fn pressed(app: &tauri::AppHandle, id: u32) {
+#[cfg(windows)]
+pub(crate) fn pressed(app: &tauri::AppHandle, key: Shortcut) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        // The focused settings page may be recording the same key. Otherwise
-        // the native window can open even when the main WebView is suspended.
-        #[cfg(windows)]
-        let handled = match super::wheel::background_toggle(&handle) {
-            Ok(value) => value,
-            Err(err) => {
-                eprintln!("wheel: {err}");
-                false
-            }
-        };
-        #[cfg(not(windows))]
-        let handled = false;
-        let _ = handle.emit_to("main", "shortcut", (id, handled));
+        if let Err(err) = super::wheel::begin_hold(&handle, key) {
+            eprintln!("wheel: {err}");
+        }
     });
 }
 

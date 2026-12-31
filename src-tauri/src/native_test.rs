@@ -47,10 +47,9 @@ fn check_background(app: &AppHandle, main: &WebviewWindow) {
     .center()
     .build()
     .unwrap();
-    let id = "Ctrl+Alt+Shift+Digit9"
-        .parse::<tauri_plugin_global_shortcut::Shortcut>()
-        .unwrap()
-        .id();
+    // Exercise the real non-activating window without faking physical keys.
+    // Timed hold and release are covered separately by gesture unit tests.
+    let mut session = 1 << 31;
     main.eval(
         "document.getElementById('enabled').checked=true;document.getElementById('save').click()",
     )
@@ -79,7 +78,8 @@ fn check_background(app: &AppHandle, main: &WebviewWindow) {
         let fg = unsafe { GetForegroundWindow() };
         assert!(!fg.is_null());
         assert_ne!(fg, main.hwnd().unwrap().0, "main still has focus");
-        keys::pressed(app, id);
+        session += 1;
+        desktop::show_wheel(app, session, None).unwrap();
         wait_for(app,"wheel","!document.body.hidden && document.getElementById('route').textContent.includes('预览')");
         let wheel = app.get_webview_window("wheel").unwrap();
         std::thread::sleep(Duration::from_millis(500));
@@ -96,7 +96,7 @@ fn check_background(app: &AppHandle, main: &WebviewWindow) {
             wheel.hwnd().unwrap().0,
             "{mode}: wheel obscured"
         );
-        keys::pressed(app, id);
+        wheel::dismiss(&wheel, Some(session)).unwrap();
         wait_for(app, "wheel", "document.body.hidden");
         assert!(!wheel.is_visible().unwrap(), "{mode}: wheel still visible");
     }

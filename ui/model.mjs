@@ -39,6 +39,11 @@ export function wheelDigit(event) {
   if(!/^(Digit|Numpad)[0-8]$/.test(event.code)||event.key!==event.code.at(-1))return null
   return Number(event.key)
 }
+// A neutral release must never be interpreted as the explicit 0 (stop) key.
+export function releaseSlot(wheel,session,slot) {
+  if(!wheel?.hold||wheel.session!==session)return null
+  return Number.isInteger(slot)&&slot>=1&&slot<=8&&wheel.slots[slot-1]?slot:9
+}
 export function wheelAction(state,slot,library,channel,broadcast) {
   if(!state||state.preview||!channel||state.broadcast!==broadcast) return null
   if(slot===0) return {type:"stop"}

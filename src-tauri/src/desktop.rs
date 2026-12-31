@@ -39,7 +39,7 @@ pub async fn set_layer(
         blur: blur.unwrap_or_default(),
         session,
     };
-    update(webview.app_handle(), &kind, options).map_err(|e| e.to_string())
+    update(webview.app_handle(), &kind, options, None).map_err(|e| e.to_string())
 }
 struct Layout {
     visible: bool,
@@ -60,7 +60,11 @@ pub fn prepare_wheel(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn show_wheel(app: &AppHandle, session: u32) -> tauri::Result<()> {
+pub fn show_wheel(
+    app: &AppHandle,
+    session: u32,
+    trigger: Option<tauri_plugin_global_shortcut::Shortcut>,
+) -> tauri::Result<()> {
     update(
         app,
         "wheel",
@@ -73,10 +77,16 @@ pub fn show_wheel(app: &AppHandle, session: u32) -> tauri::Result<()> {
             blur: 0,
             session: Some(session),
         },
+        trigger,
     )
 }
 
-fn update(app: &AppHandle, kind: &str, opts: Layout) -> tauri::Result<()> {
+fn update(
+    app: &AppHandle,
+    kind: &str,
+    opts: Layout,
+    trigger: Option<tauri_plugin_global_shortcut::Shortcut>,
+) -> tauri::Result<()> {
     let prior = app.get_webview_window(kind);
     let wheel = kind == "wheel";
     let voice = kind == "voice";
@@ -149,7 +159,7 @@ fn update(app: &AppHandle, kind: &str, opts: Layout) -> tauri::Result<()> {
     w.set_ignore_cursor_events(voice || (!wheel && opts.locked))?;
     #[cfg(windows)]
     if wheel {
-        return super::wheel::attach(&w, opts.session.expect("wheel session"));
+        return super::wheel::attach(&w, opts.session.expect("wheel session"), trigger);
     }
     if !w.is_visible()? {
         visibility(&w, true)?

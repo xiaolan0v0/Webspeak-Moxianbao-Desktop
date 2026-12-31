@@ -1,4 +1,4 @@
-import {origin,chord,soundKey,roster,readTrack,readClock,settings,pageOf,wheelAction,wheelDigit,placement} from "./model.mjs"
+import {origin,chord,soundKey,roster,readTrack,readClock,settings,pageOf,wheelAction,wheelDigit,releaseSlot,placement} from "./model.mjs"
 const $=id=>document.getElementById(id)
 const {invoke}=window.__TAURI__.core
 const layers=new BroadcastChannel("mxb.desktop.v1")
@@ -100,7 +100,7 @@ layers.onmessage=({data})=>{
   if(data?.ready==="wheel"){cacheWheel();renderWheel()}
   if(data?.kind==="wheel-input"&&wheel&&data.session===wheel.session&&data.page===wheel.page){
     if(data.code===12||data.code===13)turn(data.code===12?-1:1,"dom")
-    else control(data.code)
+    else if(!wheel.hold||data.code===9)control(data.code)
   }
   if(!demo&&opts&&data?.kind==="lyric-ui"){
     if(typeof data.visible==="boolean")lyricVisible=data.visible
@@ -245,7 +245,7 @@ function wheelPage(){
 function cacheWheel(){
   // Only the visible page is needed for the background window's first frame.
   layers.postMessage({kind:"wheel-cache",state:{
-    ...wheelPage(),preview:!connected()||!library.length
+    ...wheelPage(),preview:$("panel").open||!connected()||!library.length
   }})
 }
 function warm(){
@@ -264,7 +264,7 @@ function closeWheel(){
   layers.postMessage({kind:"wheel",session,state:null})
   if(back&&!$("panel").open)$("panel").showModal()
 }
-function openWheel(preview=false,returnToPanel=false,nativeId=null){
+function openWheel(preview=false,returnToPanel=false,nativeId=null,hold=false){
   if(wheel){
     closeWheel()
     if(nativeId===null)return
@@ -272,7 +272,7 @@ function openWheel(preview=false,returnToPanel=false,nativeId=null){
   if(!preview&&!connected())return notice("请先加入语音频道")
   endDemo()
   const session=nativeId??++sequence
-  wheel={session,preview:preview||!library.length,returnToPanel,buttons:0,...wheelPage()}
+  wheel={session,hold,preview:preview||!library.length,returnToPanel,buttons:0,...wheelPage()}
   lastScroll=null
   if(nativeId===null)display("wheel",true,false,{session})
   wheelTimer=setTimeout(closeWheel,15000)
@@ -309,7 +309,7 @@ function control(code){
 // The focused shell can also receive a plain keydown during a preview.
 // Native and local selections share control(), which consumes the session once.
 window.addEventListener("keydown",e=>{
-  if(!wheel)return
+  if(!wheel||wheel.hold)return
   const code=wheelDigit(e)
   if(code===null||!(wheel.buttons&(1<<code)))return
   e.preventDefault()
@@ -332,10 +332,10 @@ $("keys").onclick=()=>{
   $("enabled").checked=cfg.enabled
   $("previewResult").textContent=""
   $("error").textContent=""
-  routing();$("panel").showModal()
+  routing();$("panel").showModal();cacheWheel()
 }
 $("close").onclick=()=>$("panel").close()
-$("panel").onclose=endRecord
+$("panel").onclose=()=>{endRecord();cacheWheel()}
 $("refresh").onclick=()=>message(sounds,{type:"refresh"})
 $("tryWheel").onclick=()=>{
   $("panel").close();openWheel(true,true)
@@ -363,23 +363,28 @@ $("save").onclick=async()=>{
     await register(draft,enabled)
     cfg.wheel=draft;cfg.enabled=enabled
     save();showStatus();warm();$("panel").close()
-    notice(enabled?"按 "+keyLabel(cfg.wheel)+" 呼出音效轮盘":"已停用轮盘快捷键")
+    notice(enabled?"按住 "+keyLabel(cfg.wheel)+" 选择音效，松开播放":"已停用轮盘快捷键")
   }catch(e){$("error").textContent=String(e)}
   finally{$("save").disabled=false}
 }
 async function initKeys(){
   const {listen}=window.__TAURI__.event
-  await listen("wheel-inputs",({payload:[id,buttons,raw]})=>{
-    if(id>=0x80000000&&wheel?.session!==id)openWheel(!connected(),false,id)
+  await listen("wheel-inputs",({payload:[id,buttons,raw,trigger]})=>{
+    if(id>=0x80000000&&wheel?.session!==id){
+      if(recording||(trigger!=null&&trigger!==hotkey)){
+        if(recording){draft=cfg.wheel;endRecord()}
+        display("wheel",false,false,{session:id})
+        return
+      }
+      openWheel(trigger==null||$("panel").open||!connected(),false,id,trigger!=null)
+    }
     if(wheel?.session!==id)return
     Object.assign(wheel,{buttons,raw});renderWheel()
   })
   await listen("wheel-control",({payload:[id,code]})=>{if(wheel?.session===id)control(code)})
-  await listen("shortcut",({payload:[id,handled]})=>{
-    if(id!==hotkey)return
-    if(handled)return
-    if(recording){draft=cfg.wheel;endRecord();return}
-    openWheel($("panel").open||!connected())
+  await listen("wheel-release",({payload:[id,slot]})=>{
+    const code=releaseSlot(wheel,id,slot)
+    if(code!==null)control(code)
   })
   await register(cfg.wheel,cfg.enabled);showStatus()
   if(stored?.wheel&&stored.wheel!==cfg.wheel){
