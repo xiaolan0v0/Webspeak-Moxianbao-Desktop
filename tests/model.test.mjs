@@ -5,21 +5,37 @@ import {chord, settings, lines,readTrack,readClock,roster,placement,pageOf,wheel
 test("key capture uses physical keys and rejects plain typing and reserved combinations",()=>{
   assert.equal(chord({code:"KeyA",ctrlKey:true,shiftKey:true}),"Ctrl+Shift+KeyA")
   assert.equal(chord({code:"Numpad3",altKey:true}),"Alt+Numpad3")
-  assert.equal(chord({code:"F8"}),"F8")
+  assert.equal(chord({code:"Digit1",altKey:true}),"Alt+Digit1")
   for (const e of [{code:"KeyQ"},{code:"Digit0"},{code:"F12"},{code:"F4",altKey:true},{code:"Enter",ctrlKey:true}]) assert.equal(chord(e),null)
 })
 test("key capture supports Windows input without a physical scan code",()=>{
-  assert.equal(chord({code:"", key:"F9",ctrlKey:true,shiftKey:true}),"Ctrl+Shift+F9")
+  assert.equal(chord({code:"",key:"f",ctrlKey:true,shiftKey:true}),"Ctrl+Shift+KeyF")
   assert.equal(chord({code:"Unidentified",key:"9",ctrlKey:true,altKey:true}),"Ctrl+Alt+Digit9")
   assert.equal(chord({key:"3",location:3,altKey:true}),"Alt+Numpad3")
   assert.equal(chord({key:"j",ctrlKey:true}),"Ctrl+KeyJ")
-  assert.equal(chord({key:"Unidentified",keyCode:119}),"F8")
+  assert.equal(chord({key:"Unidentified",keyCode:119,altKey:true}),null)
   assert.equal(chord({code:"KeyQ",key:"a",ctrlKey:true}),"Ctrl+KeyQ")
   for(const event of [{key:"F12"},{keyCode:123},{key:"F4",altKey:true},{key:"字",isComposing:true,ctrlKey:true},{key:"4"},{code:"Space",keyCode:119}]) assert.equal(chord(event),null)
 })
+test("F1 through F24 are never bound, including modified and legacy events",()=>{
+  for(let n=1;n<=24;n++){
+    for(const event of [{code:"F"+n},{key:"F"+n},{keyCode:111+n}]){
+      assert.equal(chord(event),null)
+      assert.equal(chord({...event,ctrlKey:true,altKey:true,shiftKey:true}),null)
+    }
+    for(const wheel of ["F"+n,"Ctrl+Alt+F"+n]){
+      const cfg=settings({wheel,enabled:true})
+      assert.equal(cfg.wheel,"Alt+Digit1")
+      assert.equal(cfg.enabled,true)
+    }
+  }
+  assert.equal(settings({wheel:"F8",enabled:false}).enabled,false)
+  assert.equal(settings({wheel:"Alt+KeyF",enabled:true}).wheel,"Alt+KeyF")
+  assert.equal(settings({wheel:"Ctrl+Shift+Numpad7",enabled:true}).wheel,"Ctrl+Shift+Numpad7")
+})
 test("migration retains overlay settings without registering direct-play keys",()=>{
   const s=settings({x:71,mode:"speakers",bot:true,enabled:true,rows:[{key:"F9",action:"server:uwu_102"}]})
-  assert.deepEqual(s,{x:71,y:50,mode:"speakers",bot:true,self:false,enabled:false,wheel:"F8"})
+  assert.deepEqual(s,{x:71,y:50,mode:"speakers",bot:true,self:false,enabled:false,wheel:"Alt+Digit1"})
   assert.deepEqual(settings({mode:"unknown",x:NaN,y:-2}),settings())
   assert.equal(settings({enabled:true,wheel:"Ctrl+KeyR"}).enabled,true)
 })

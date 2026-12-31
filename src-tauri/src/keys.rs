@@ -9,20 +9,35 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
     tauri_plugin_global_shortcut::Builder::new()
         .with_handler(|app: &tauri::AppHandle, key, event| {
             if event.state == ShortcutState::Pressed {
-                let _ = app.emit_to("main", "shortcut", key.id());
+                pressed(app, key.id());
             }
         })
         .build()
+}
+
+pub(crate) fn pressed(app: &tauri::AppHandle, id: u32) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        // The focused settings page may be recording the same key. Otherwise
+        // the native window can open even when the main WebView is suspended.
+        #[cfg(windows)]
+        let handled = match super::wheel::background_toggle(&handle) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("wheel: {err}");
+                false
+            }
+        };
+        #[cfg(not(windows))]
+        let handled = false;
+        let _ = handle.emit_to("main", "shortcut", (id, handled));
+    });
 }
 
 fn parse(spec: &str) -> Result<Shortcut, String> {
     let mut parts = spec.split('+');
     let code = parts.next_back().unwrap_or("");
     let modifiers: Vec<_> = parts.collect();
-    let function = code
-        .strip_prefix('F')
-        .and_then(|n| n.parse::<u8>().ok())
-        .is_some_and(|n| (1..=24).contains(&n) && n != 12);
     let letter = code
         .strip_prefix("Key")
         .is_some_and(|k| k.len() == 1 && k.as_bytes()[0].is_ascii_uppercase());
@@ -31,12 +46,11 @@ fn parse(spec: &str) -> Result<Shortcut, String> {
         .or_else(|| code.strip_prefix("Numpad"))
         .is_some_and(|k| k.len() == 1 && k.as_bytes()[0].is_ascii_digit());
     if spec.len() > 38
-        || !(function || letter || digit)
-        || (!function && !modifiers.contains(&"Ctrl") && !modifiers.contains(&"Alt"))
+        || !(letter || digit)
+        || (!modifiers.contains(&"Ctrl") && !modifiers.contains(&"Alt"))
         || modifiers
             .iter()
             .any(|m| !matches!(*m, "Ctrl" | "Alt" | "Shift"))
-        || (code == "F4" && modifiers.contains(&"Alt"))
     {
         return Err(format!("不支持的组合键 {spec}"));
     }
@@ -45,12 +59,10 @@ fn parse(spec: &str) -> Result<Shortcut, String> {
 
 // Register additions first. A conflict never discards the previous working bindings.
 #[tauri::command]
-pub fn configure_keys(webview: Webview, keys: Vec<String>) -> Result<Vec<u32>, String> {
+pub async fn configure_keys(webview: Webview, keys: Vec<String>) -> Result<Vec<u32>, String> {
     if webview.label() != super::MAIN || keys.len() > 64 {
         return Err("最多绑定 64 个快捷键".into());
     }
-    let state = webview.state::<Active>();
-    let mut previous = state.0.lock().map_err(|_| "快捷键不可用")?;
     let mut next = HashMap::new();
     let mut ids = Vec::new();
     for spec in &keys {
@@ -59,6 +71,15 @@ pub fn configure_keys(webview: Webview, keys: Vec<String>) -> Result<Vec<u32>, S
             return Err(format!("快捷键重复 {spec}"));
         }
         ids.push(key.id());
+    }
+    #[cfg(windows)]
+    if !keys.is_empty() {
+        super::desktop::prepare_wheel(webview.app_handle()).map_err(|e| e.to_string())?;
+    }
+    let state = webview.state::<Active>();
+    let mut previous = state.0.lock().map_err(|_| "快捷键不可用")?;
+    if *previous == next {
+        return Ok(ids);
     }
     let manager = webview.app_handle().global_shortcut();
     let mut added: Vec<Shortcut> = Vec::new();
@@ -87,13 +108,21 @@ pub fn configure_keys(webview: Webview, keys: Vec<String>) -> Result<Vec<u32>, S
 mod tests {
     use super::*;
     #[test]
+    fn function_keys_are_unsupported() {
+        for n in 1..=24 {
+            for prefix in ["", "Ctrl+", "Alt+", "Ctrl+Alt+Shift+"] {
+                let spec = format!("{prefix}F{n}");
+                assert!(parse(&spec).is_err(), "{spec}");
+            }
+        }
+    }
+    #[test]
     fn supported_bindings() {
         for s in [
             "Ctrl+Alt+Digit1",
             "Alt+Numpad7",
             "Ctrl+Shift+KeyA",
-            "F9",
-            "F13",
+            "Alt+Digit1",
         ] {
             assert!(parse(s).is_ok(), "{s}");
         }

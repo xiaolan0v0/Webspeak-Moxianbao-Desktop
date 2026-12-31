@@ -1,7 +1,7 @@
 use super::{local_page, Profile, MAIN};
 use tauri::{
-    webview::NewWindowResponse, Manager, PhysicalPosition, PhysicalSize, Webview, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    webview::NewWindowResponse, AppHandle, Manager, PhysicalPosition, PhysicalSize, Webview,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 fn place(start: i32, space: u32, size: u32, percent: u8) -> i32 {
@@ -39,7 +39,7 @@ pub async fn set_layer(
         blur: blur.unwrap_or_default(),
         session,
     };
-    update(&webview, &kind, options).map_err(|e| e.to_string())
+    update(webview.app_handle(), &kind, options).map_err(|e| e.to_string())
 }
 struct Layout {
     visible: bool,
@@ -51,8 +51,32 @@ struct Layout {
     session: Option<u32>,
 }
 
-fn update(webview: &Webview, kind: &str, opts: Layout) -> tauri::Result<()> {
-    let app = webview.app_handle();
+#[cfg(windows)]
+pub fn prepare_wheel(app: &AppHandle) -> tauri::Result<()> {
+    if app.get_webview_window("wheel").is_none() {
+        create_layer(app, "wheel")?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn show_wheel(app: &AppHandle, session: u32) -> tauri::Result<()> {
+    update(
+        app,
+        "wheel",
+        Layout {
+            visible: true,
+            locked: false,
+            x: 50,
+            y: 50,
+            expanded: false,
+            blur: 0,
+            session: Some(session),
+        },
+    )
+}
+
+fn update(app: &AppHandle, kind: &str, opts: Layout) -> tauri::Result<()> {
     let prior = app.get_webview_window(kind);
     let wheel = kind == "wheel";
     let voice = kind == "voice";
@@ -60,7 +84,7 @@ fn update(webview: &Webview, kind: &str, opts: Layout) -> tauri::Result<()> {
         if let Some(w) = prior {
             #[cfg(windows)]
             if wheel {
-                super::wheel::attach(&w, None)?;
+                return super::wheel::dismiss(&w, opts.session);
             }
             visibility(&w, false)?;
         }
@@ -84,31 +108,9 @@ fn update(webview: &Webview, kind: &str, opts: Layout) -> tauri::Result<()> {
     let scale = monitor.scale_factor();
     let px = |v: f64| (v * scale).round() as u32;
     let created = prior.is_none();
-    let w = if let Some(w) = prior {
-        w
-    } else {
-        let path = format!("/{kind}.html");
-        let title = match kind {
-            "voice" => "语音覆盖层",
-            "wheel" => "音效轮盘",
-            _ => "桌面歌词",
-        };
-        WebviewWindowBuilder::new(app, kind, WebviewUrl::App(format!("{kind}.html").into()))
-            .data_directory(app.state::<Profile>().0.clone())
-            .title(format!("魔仙堡 · {title}"))
-            .transparent(true)
-            .decorations(false)
-            .shadow(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .visible(false)
-            .focused(false)
-            .focusable(false)
-            .resizable(false)
-            .closable(false)
-            .on_navigation(move |url| local_page(url, &path))
-            .on_new_window(|_, _| NewWindowResponse::Deny)
-            .build()?
+    let w = match prior {
+        Some(w) => w,
+        None => create_layer(app, kind)?,
     };
     if wheel {
         let extent = monitor.size();
@@ -145,14 +147,39 @@ fn update(webview: &Webview, kind: &str, opts: Layout) -> tauri::Result<()> {
         lyric_layout(&w, &opts)?;
     }
     w.set_ignore_cursor_events(voice || (!wheel && opts.locked))?;
+    #[cfg(windows)]
+    if wheel {
+        return super::wheel::attach(&w, opts.session.expect("wheel session"));
+    }
     if !w.is_visible()? {
         visibility(&w, true)?
     }
-    #[cfg(windows)]
-    if wheel {
-        super::wheel::attach(&w, opts.session)?;
-    }
     Ok(())
+}
+
+fn create_layer(app: &AppHandle, kind: &str) -> tauri::Result<WebviewWindow> {
+    let path = format!("/{kind}.html");
+    let title = match kind {
+        "voice" => "语音覆盖层",
+        "wheel" => "音效轮盘",
+        _ => "桌面歌词",
+    };
+    WebviewWindowBuilder::new(app, kind, WebviewUrl::App(format!("{kind}.html").into()))
+        .data_directory(app.state::<Profile>().0.clone())
+        .title(format!("魔仙堡 · {title}"))
+        .transparent(true)
+        .decorations(false)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .focused(false)
+        .focusable(false)
+        .resizable(false)
+        .closable(false)
+        .on_navigation(move |url| local_page(url, &path))
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()
 }
 
 // Tao's normal show() can activate a window again after its first display.

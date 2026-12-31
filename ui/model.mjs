@@ -4,12 +4,10 @@ export const origin = "https://ts.xiaolan0v0.online"
 function shortcutCode({code,key,keyCode,location}) {
   if (code && code !== "Unidentified") return code
   if (typeof key === "string") {
-    if (/^F\d{1,2}$/.test(key)) return key
     if (/^[a-zA-Z]$/.test(key)) return "Key"+key.toUpperCase()
     if (/^[0-9]$/.test(key)) return (location===3?"Numpad":"Digit")+key
   }
   if (!Number.isInteger(keyCode)) return ""
-  if (keyCode>=112 && keyCode<=135) return "F"+(keyCode-111)
   if (keyCode>=65 && keyCode<=90) return "Key"+String.fromCharCode(keyCode)
   if (keyCode>=48 && keyCode<=57) return "Digit"+(keyCode-48)
   if (keyCode>=96 && keyCode<=105) return "Numpad"+(keyCode-96)
@@ -18,17 +16,18 @@ function shortcutCode({code,key,keyCode,location}) {
 export function chord(event) {
   const {ctrlKey, altKey, shiftKey, metaKey} = event
   const code=shortcutCode(event)
-  const fn = /^F([1-9]|1[013-9]|2[0-4])$/.test(code)
-  if (event.isComposing || metaKey || (code === "F4" && altKey)) return null
-  if (!fn && (!(ctrlKey || altKey) || !/^(Key[A-Z]|Digit[0-9]|Numpad[0-9])$/.test(code))) return null
+  if (event.isComposing || metaKey || !(ctrlKey || altKey)) return null
+  if (!/^(Key[A-Z]|Digit[0-9]|Numpad[0-9])$/.test(code)) return null
   return [ctrlKey && "Ctrl", altKey && "Alt", shiftKey && "Shift", code].filter(Boolean).join("+")
 }
 export const soundKey = key => typeof key === "string" && /^(server|local):[a-zA-Z0-9_-]{1,140}$/.test(key)
 export function settings(saved={}) {
+  const savedKey=typeof saved?.wheel==="string"?saved.wheel:""
+  const wheel=!savedKey||/(^|\+)F\d{1,2}$/i.test(savedKey)?"Alt+Digit1":savedKey
   const percent=(n,d)=>Number.isInteger(n)&&n>=0&&n<=100?n:d
   return {mode:["channel","speakers"].includes(saved?.mode)?saved.mode:"off",
     self:saved?.self===true,bot:saved?.bot===true,x:percent(saved?.x,2),y:percent(saved?.y,50),
-    wheel:typeof saved?.wheel==="string"?saved.wheel:"F8",enabled:saved?.enabled===true&&!!saved?.wheel}
+    wheel,enabled:saved?.enabled===true&&!!savedKey}
 }
 export function pageOf(items,index) {
   const count=Math.max(1,Math.ceil(items.length/8))

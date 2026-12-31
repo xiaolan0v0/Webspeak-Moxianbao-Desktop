@@ -10,6 +10,7 @@
       "csp": "default-src 'self'; frame-src https://ts.xiaolan0v0.online; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'",
       "capabilities": [
         { "identifier": "desktop-main", "windows": ["main"], "permissions": ["allow-configure-keys", "allow-set-layer", "core:event:allow-listen", "core:event:allow-unlisten"] },
+        { "identifier": "desktop-wheel", "windows": ["wheel"], "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"] },
         { "identifier": "desktop-lyrics", "windows": ["lyrics"], "permissions": ["core:window:allow-start-dragging"] }
       ]
     }

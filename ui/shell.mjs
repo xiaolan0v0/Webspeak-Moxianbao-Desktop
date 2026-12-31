@@ -97,7 +97,7 @@ layers.onmessage=({data})=>{
   if(data?.ready==="lyrics"){
     lyricReady=true;clearTimeout(lyricTimer);lyricTimer=null;sendLyrics()
   }
-  if(data?.ready==="wheel")renderWheel()
+  if(data?.ready==="wheel"){cacheWheel();renderWheel()}
   if(data?.kind==="wheel-input"&&wheel&&data.session===wheel.session&&data.page===wheel.page){
     if(data.code===12||data.code===13)turn(data.code===12?-1:1,"dom")
     else control(data.code)
@@ -120,7 +120,7 @@ function watchVoice(){
   disconnect(voice);frame=null
   const timeout=()=>{
     if(status!=="offline")status="unknown"
-    frame=null;closeWheel();showStatus();sendVoice();sendLyrics()
+    frame=null;closeWheel();cacheWheel();showStatus();sendVoice();sendLyrics()
     heartbeat=setTimeout(watchVoice,30000)
   }
   heartbeat=setTimeout(timeout,12000)
@@ -134,7 +134,10 @@ function watchVoice(){
       track=clock=null
       if(!wheel?.preview)closeWheel()
     }
-    if(opts&&before!==connected()){lyricVisible=true;sendLyrics()}
+    if(before!==connected()){
+      cacheWheel()
+      if(opts){lyricVisible=true;sendLyrics()}
+    }
     showStatus();sendVoice()
   })
   voice.onmessageerror=timeout
@@ -144,6 +147,7 @@ function connect(){
   closeWheel()
   disconnect(lyrics);disconnect(sounds)
   ready=catalog=false;status="offline";lastRoster=0;library=[]
+  cacheWheel()
   resetLyrics();watchVoice()
   lyrics=channel("ysumcl.lyrics.connect",2,{},(m,p)=>{
     if(p!==lyrics)return
@@ -234,7 +238,18 @@ function setupOverlay(){
 // The website owns playback. A wheel session is a read-only snapshot of its
 // current list and route. Ignore delayed input after closing or changing pages.
 let page=0,lastScroll=null
+function wheelPage(){
+  const empty=library.length?"":catalog?"暂无音效":"正在连接音效板"
+  return {...pageOf(library,page),empty,broadcast}
+}
+function cacheWheel(){
+  // Only the visible page is needed for the background window's first frame.
+  layers.postMessage({kind:"wheel-cache",state:{
+    ...wheelPage(),preview:!connected()||!library.length
+  }})
+}
 function warm(){
+  cacheWheel()
   const entries=wheel?.slots??(cfg.enabled?pageOf(library,page).slots:[])
   message(sounds,{type:"warm",keys:entries.map(item=>item.key)})
 }
@@ -243,21 +258,23 @@ function renderWheel(){
 }
 function closeWheel(){
   if(!wheel)return
-  const back=wheel.returnToPanel
+  const {session,returnToPanel:back}=wheel
   wheel=null;clearTimeout(wheelTimer)
-  display("wheel",false)
-  layers.postMessage({kind:"wheel",state:null})
+  display("wheel",false,false,{session})
+  layers.postMessage({kind:"wheel",session,state:null})
   if(back&&!$("panel").open)$("panel").showModal()
 }
-function openWheel(preview=false,returnToPanel=false){
-  if(wheel)return closeWheel()
+function openWheel(preview=false,returnToPanel=false,nativeId=null){
+  if(wheel){
+    closeWheel()
+    if(nativeId===null)return
+  }
   if(!preview&&!connected())return notice("请先加入语音频道")
-  if(!catalog||!library.length)return notice("音效列表为空，请在音效板中添加音效")
   endDemo()
-  const session=++sequence
-  wheel={session,preview,broadcast,returnToPanel,buttons:0,...pageOf(library,page)}
+  const session=nativeId??++sequence
+  wheel={session,preview:preview||!library.length,returnToPanel,buttons:0,...wheelPage()}
   lastScroll=null
-  display("wheel",true,false,{session})
+  if(nativeId===null)display("wheel",true,false,{session})
   wheelTimer=setTimeout(closeWheel,15000)
   renderWheel();warm()
 }
@@ -316,13 +333,14 @@ $("tryWheel").onclick=()=>{
 }
 record.onclick=()=>{recording=true;record.textContent="请按组合键…";$("error").textContent=""}
 record.onblur=endRecord
+window.addEventListener("blur",()=>{if(recording)endRecord()})
 record.onkeydown=e=>{
   if(!recording||e.key==="Tab")return
   e.preventDefault()
   if(e.key==="Escape"){endRecord();return}
   if(e.repeat||e.isComposing||["Control","Alt","Shift","AltGraph","Meta"].includes(e.key))return
   const value=chord(e)
-  if(!value){$("error").textContent="请使用功能键，或用 Ctrl、Alt 搭配字母或数字。";return}
+  if(!value){$("error").textContent="请用 Ctrl 或 Alt 搭配字母或数字，不支持 F 区按键。";return}
   draft=value;endRecord();$("error").textContent=""
 }
 async function register(key,enabled){
@@ -343,16 +361,22 @@ $("save").onclick=async()=>{
 async function initKeys(){
   const {listen}=window.__TAURI__.event
   await listen("wheel-inputs",({payload:[id,buttons,raw]})=>{
+    if(id>=0x80000000&&wheel?.session!==id)openWheel(!connected(),false,id)
     if(wheel?.session!==id)return
     Object.assign(wheel,{buttons,raw});renderWheel()
   })
   await listen("wheel-control",({payload:[id,code]})=>{if(wheel?.session===id)control(code)})
-  await listen("shortcut",({payload})=>{
-    if(payload!==hotkey)return
+  await listen("shortcut",({payload:[id,handled]})=>{
+    if(id!==hotkey)return
+    if(handled)return
     if(recording){draft=cfg.wheel;endRecord();return}
-    if(!$("panel").open)openWheel(!connected())
+    openWheel($("panel").open||!connected())
   })
   await register(cfg.wheel,cfg.enabled);showStatus()
+  if(stored?.wheel&&stored.wheel!==cfg.wheel){
+    save()
+    if(cfg.enabled)notice("不支持 F 区按键，轮盘快捷键已改为 "+keyLabel(cfg.wheel))
+  }
 }
 setupOverlay()
 initKeys().catch(err=>notice("轮盘快捷键未生效 "+err))

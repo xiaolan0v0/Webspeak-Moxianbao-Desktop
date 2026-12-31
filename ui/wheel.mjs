@@ -1,9 +1,9 @@
 const bus=new BroadcastChannel("mxb.desktop.v1")
 const $=id=>document.getElementById(id)
-let current=null,expiry
+let current=null,expiry,cached
 const slots=[]
 function input(code){
-  if(current)bus.postMessage({kind:"wheel-input",session:current.session,page:current.page,code})
+  if(current&&(!current.pending||code===9))bus.postMessage({kind:"wheel-input",session:current.session,page:current.page,code})
 }
 function point(index,r,offset=0){
   const angle=(index*45+offset-90)*Math.PI/180
@@ -32,7 +32,7 @@ function highlight(index){
     const active=index===i&&!el.disabled
     path.classList.toggle("active",active);el.classList.toggle("active",active)
   })
-  $("name").textContent=current?.slots[index]?.name||"魔仙堡"
+  $("name").textContent=current?.empty||current?.slots[index]?.name||"魔仙堡"
 }
 for(let i=0;i<8;i++)slots.push(create(i))
 function paint(state){
@@ -63,5 +63,13 @@ $("prev").onclick=()=>input(10)
 $("next").onclick=()=>input(11)
 window.addEventListener("contextmenu",e=>{e.preventDefault();input(9)})
 window.addEventListener("wheel",e=>{e.preventDefault();if(e.deltaY)input(e.deltaY<0?12:13)},{passive:false})
-bus.onmessage=({data})=>{if(data.kind==="wheel")paint(data.state)}
+bus.onmessage=({data})=>{
+  if(data.kind==="wheel-cache")cached=data.state
+  if(data.kind==="wheel"&&(data.state||current?.session===data.session))paint(data.state)
+}
+const {listen}=window.__TAURI__.event
+await listen("wheel-show",({payload:[session,buttons,raw]})=>{
+  if(cached&&current?.session!==session)paint({...cached,session,buttons,raw,pending:true})
+})
+await listen("wheel-closed",({payload})=>{if(current?.session===payload)paint(null)})
 bus.postMessage({ready:"wheel"})

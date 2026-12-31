@@ -1,9 +1,9 @@
-//! All registrations belong to our own wheel HWND and only exist while it is
-//! visible. No keyboard/mouse hooks and no access to the game's process.
+//! Selection shortcuts and mouse input belong to the visible wheel only.
 use std::{
     cell::RefCell,
     mem::size_of,
     ptr::null_mut,
+    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -26,6 +26,10 @@ const KEYS: [u16; 12] = [
     48, 49, 50, 51, 52, 53, 54, 55, 56, VK_ESCAPE, VK_PRIOR, VK_NEXT,
 ];
 const TTL: Duration = Duration::from_secs(15);
+// The shell assigns low IDs to previews. Native background sessions use
+// the upper half so delayed WebView callbacks cannot close a newer wheel.
+const BACKGROUND: u32 = 1 << 31;
+static NEXT: AtomicU32 = AtomicU32::new(0);
 struct Active {
     app: AppHandle,
     session: u32,
@@ -40,6 +44,31 @@ fn emit(state: &Active, code: i32) {
     let _ = state
         .app
         .emit_to("main", "wheel-control", (state.session, code));
+    if code == 9 {
+        let _ = state.app.emit_to("wheel", "wheel-closed", state.session);
+    }
+}
+
+// Called on the native UI thread, which also owns ACTIVE and the wheel HWND.
+pub fn background_toggle(app: &AppHandle) -> tauri::Result<bool> {
+    let Some(w) = app.get_webview_window("wheel") else {
+        return Ok(false);
+    };
+    let hwnd = w.hwnd()?.0 as HWND;
+    if ACTIVE.with(|slot| slot.borrow().is_some()) {
+        unsafe {
+            stop(hwnd, true);
+        }
+        return Ok(true);
+    }
+    if let Some(main) = app.get_webview_window(super::MAIN) {
+        if unsafe { GetForegroundWindow() } == main.hwnd()?.0 as HWND {
+            return Ok(false);
+        }
+    }
+    let session = BACKGROUND | NEXT.fetch_add(1, Ordering::Relaxed);
+    super::desktop::show_wheel(app, session)?;
+    Ok(true)
 }
 
 // Preserve any raw mouse registration already made by the host runtime.
@@ -106,8 +135,12 @@ unsafe extern "system" fn messages(
     match msg {
         WM_TIMER if wp == ID => {
             let expired = ACTIVE.with(|s| {
-                s.borrow().as_ref().is_some_and(|st| {
+                s.borrow_mut().as_mut().is_some_and(|st| {
                     let fg = GetForegroundWindow();
+                    // Windows briefly reports a null HWND during an Alt+Tab.
+                    if st.foreground.is_null() && fg != hwnd {
+                        st.foreground = fg;
+                    }
                     Instant::now() >= st.deadline
                         || (!fg.is_null() && fg != st.foreground && fg != hwnd)
                 })
@@ -118,6 +151,10 @@ unsafe extern "system" fn messages(
             return 0;
         }
         WM_HOTKEY if (ID..ID + KEYS.len()).contains(&wp) => {
+            if wp == ID + 9 {
+                stop(hwnd, true);
+                return 0;
+            }
             ACTIVE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     emit(st, (wp - ID) as i32);
@@ -155,13 +192,25 @@ unsafe extern "system" fn messages(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
-pub fn attach(w: &WebviewWindow, session: Option<u32>) -> tauri::Result<()> {
+pub fn dismiss(w: &WebviewWindow, session: Option<u32>) -> tauri::Result<()> {
+    let handle = w.hwnd()?.0 as usize;
+    w.run_on_main_thread(move || unsafe {
+        if ACTIVE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|st| Some(st.session) == session)
+        }) {
+            stop(handle as HWND, true);
+        }
+    })
+}
+
+pub fn attach(w: &WebviewWindow, session: u32) -> tauri::Result<()> {
     let handle = w.hwnd()?.0 as usize;
     let app = w.app_handle().clone();
     w.run_on_main_thread(move || unsafe {
         let hwnd = handle as HWND;
         stop(hwnd, false);
-        let Some(session) = session else { return };
         if SetWindowSubclass(hwnd, Some(messages), ID, 0) == 0 {
             let _ = app.emit_to("main", "wheel-control", (session, 9));
             return;
@@ -180,25 +229,33 @@ pub fn attach(w: &WebviewWindow, session: Option<u32>) -> tauri::Result<()> {
                 state.buttons |= 1 << i;
             }
         }
-        let _ = state.app.emit_to(
-            "main",
-            "wheel-inputs",
-            (session, state.buttons, state.previous.is_some()),
-        );
+        let inputs = (session, state.buttons, state.previous.is_some());
+        let app = state.app.clone();
         ACTIVE.with(|slot| slot.replace(Some(state)));
         if SetTimer(hwnd, ID, 200, None) == 0 {
             stop(hwnd, true);
             return;
         }
-        SetWindowPos(
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        if SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             0,
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+            SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) == 0
+        {
+            stop(hwnd, true);
+            return;
+        }
+        if session & BACKGROUND != 0 {
+            let _ = app.emit_to("wheel", "wheel-show", inputs);
+        }
+        let _ = app.emit_to("main", "wheel-inputs", inputs);
     })
 }
 #[cfg(test)]

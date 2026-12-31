@@ -55,7 +55,11 @@ fn create_main(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         }
         let result = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
             .data_directory(path.clone())
-            .title(&app.package_info().name)
+            .title(format!(
+                "{}  {}",
+                app.package_info().name,
+                app.package_info().version
+            ))
             .inner_size(1280., 840.)
             .min_inner_size(870., 590.)
             .center()
