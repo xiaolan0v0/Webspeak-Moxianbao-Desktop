@@ -34,6 +34,11 @@ export function pageOf(items,index) {
   const page=((index%count)+count)%count
   return {page,count,slots:items.slice(page*8,page*8+8)}
 }
+export function wheelDigit(event) {
+  if(event.altKey||event.ctrlKey||event.shiftKey||event.metaKey||event.isComposing||event.repeat)return null
+  if(!/^(Digit|Numpad)[0-8]$/.test(event.code)||event.key!==event.code.at(-1))return null
+  return Number(event.key)
+}
 export function wheelAction(state,slot,library,channel,broadcast) {
   if(!state||state.preview||!channel||state.broadcast!==broadcast) return null
   if(slot===0) return {type:"stop"}

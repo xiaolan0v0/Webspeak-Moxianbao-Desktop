@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import {chord, settings, lines,readTrack,readClock,roster,placement,pageOf,wheelAction} from "../ui/model.mjs"
+import {chord, settings, lines,readTrack,readClock,roster,placement,pageOf,wheelAction,wheelDigit} from "../ui/model.mjs"
 
 test("key capture uses physical keys and rejects plain typing and reserved combinations",()=>{
   assert.equal(chord({code:"KeyA",ctrlKey:true,shiftKey:true}),"Ctrl+Shift+KeyA")
@@ -45,6 +45,24 @@ test("wheel wraps in both directions and empty slots never play",()=>{
   assert.equal(pageOf(list,3).page,0)
   assert.deepEqual(pageOf([],8),{count:1,page:0,slots:[]})
   assert.equal(wheelAction({...pageOf(list,2),broadcast:true},2,list,true,true),null)
+})
+test("wheel digits select the current page on either keyboard after releasing Alt+1",()=>{
+  const list=Array.from({length:16},(_,i)=>({key:"server:"+i}))
+  const state={...pageOf(list,1),broadcast:false}
+  for(const prefix of ["Digit","Numpad"]){
+    for(let n=1;n<=8;n++){
+      const event={code:prefix+n,key:String(n)}
+      const slot=wheelDigit(event)
+      assert.deepEqual(wheelAction(state,slot,list,true,false),{type:"play",key:list[7+n].key})
+      for(const flag of ["ctrlKey","altKey","metaKey","shiftKey","repeat","isComposing"]){
+        assert.equal(wheelDigit({...event,[flag]:true}),null)
+      }
+    }
+    assert.equal(wheelDigit({code:prefix+"0",key:"0"}),0)
+    assert.equal(wheelDigit({code:prefix+"9",key:"9"}),null)
+  }
+  assert.equal(wheelDigit({code:"Numpad1",key:"End"}),null)
+  assert.equal(wheelDigit({code:"F1",key:"F1"}),null)
 })
 test("selection respects page, route, preview, deleted sounds and disconnect",()=>{
   const list=[{key:"server:bot"},{key:"local:loc_12"}]

@@ -220,8 +220,11 @@ fn probe(app: &AppHandle) {
         "!document.body.hidden && document.querySelector('.slot kbd').textContent==='1'",
     );
     assert_eq!(foreground(), before, "再次呼出轮盘时全屏窗口应保持前台");
-    wheel
-        .eval("document.getElementById('stop').click()")
+    assert_eq!(
+        read(&wheel, "!!document.querySelector('#stop, footer')"),
+        "false"
+    );
+    main.eval("window.dispatchEvent(new KeyboardEvent('keydown',{code:'Digit1',key:'1'}))")
         .unwrap();
     wait_for(app, "wheel", "document.body.hidden");
     main.set_fullscreen(false).unwrap();

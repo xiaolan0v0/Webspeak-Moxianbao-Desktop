@@ -114,7 +114,7 @@ fn update(app: &AppHandle, kind: &str, opts: Layout) -> tauri::Result<()> {
     };
     if wheel {
         let extent = monitor.size();
-        let dim = px(580.).min(extent.width).min(extent.height);
+        let dim = px(508.).min(extent.width).min(extent.height);
         let start = monitor.position();
         w.set_size(PhysicalSize::new(dim, dim))?;
         w.set_position(PhysicalPosition::new(

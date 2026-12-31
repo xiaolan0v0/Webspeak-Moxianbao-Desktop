@@ -1,4 +1,4 @@
-import {origin,chord,soundKey,roster,readTrack,readClock,settings,pageOf,wheelAction,placement} from "./model.mjs"
+import {origin,chord,soundKey,roster,readTrack,readClock,settings,pageOf,wheelAction,wheelDigit,placement} from "./model.mjs"
 const $=id=>document.getElementById(id)
 const {invoke}=window.__TAURI__.core
 const layers=new BroadcastChannel("mxb.desktop.v1")
@@ -306,6 +306,15 @@ function control(code){
   }
   else if(action)message(sounds,action)
 }
+// The focused shell can also receive a plain keydown during a preview.
+// Native and local selections share control(), which consumes the session once.
+window.addEventListener("keydown",e=>{
+  if(!wheel)return
+  const code=wheelDigit(e)
+  if(code===null||!(wheel.buttons&(1<<code)))return
+  e.preventDefault()
+  control(code)
+},true)
 function routing(){
   $("routing").classList.toggle("warn",broadcast)
   $("routing").textContent=!catalog?"正在读取音效板…":broadcast?"当前播入频道，闭麦时也会发送。可在音效板切换为仅本地。":"当前仅本地播放。可在音效板切换为播入频道。"

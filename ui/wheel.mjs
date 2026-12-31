@@ -12,27 +12,29 @@ function point(index,r,offset=0){
 function create(index){
   const path=document.createElementNS("http://www.w3.org/2000/svg","path")
   const p=(r,offset)=>point(index,r,offset).join(" ")
-  path.setAttribute("d","M"+p(233,-22)+" A233 233 0 0 1 "+p(233,22)+" L"+p(101,21.4)+" A101 101 0 0 0 "+p(101,-21.4)+" Z")
+  path.setAttribute("d","M"+p(237,-22.5)+" A237 237 0 0 1 "+p(237,22.5)+" L"+p(94,22.5)+" A94 94 0 0 0 "+p(94,-22.5)+" Z")
   $("wedges").append(path)
   const el=document.createElement("button")
   el.className="slot"
-  const [x,y]=point(index,164)
+  const [x,y]=point(index,166)
   Object.assign(el.style,{left:x/4.8+"%",top:y/4.8+"%"})
-  const key=document.createElement("kbd"),label=document.createElement("span"),source=document.createElement("small")
-  el.append(key,label,source);$("slots").append(el)
+  const key=document.createElement("kbd"),label=document.createElement("span")
+  el.append(key,label);$("slots").append(el)
   for(const area of [el,path]){
     area.onpointerenter=()=>highlight(index)
     area.onpointerleave=()=>highlight(-1)
     area.onclick=()=>{if(!el.disabled)input(index+1)}
   }
-  return {el,path,key,label,source}
+  return {el,path,key,label}
 }
 function highlight(index){
   slots.forEach(({el,path},i)=>{
     const active=index===i&&!el.disabled
     path.classList.toggle("active",active);el.classList.toggle("active",active)
   })
-  $("name").textContent=current?.empty||current?.slots[index]?.name||"魔仙堡"
+  const name=current?.empty||current?.slots[index]?.name||""
+  $("name").textContent=name
+  $("name").hidden=!name
 }
 for(let i=0;i<8;i++)slots.push(create(i))
 function paint(state){
@@ -45,20 +47,16 @@ function paint(state){
   $("route").classList.toggle("warn",!preview&&broadcast)
   $("page").textContent=(page+1)+" / "+count
   $("prev").disabled=$("next").disabled=count<2
-  $("stop").querySelector("kbd").hidden=!(buttons&1)
-  slots.forEach(({el,path,key,label,source},i)=>{
-    const item=items[i],local=item?.key.startsWith("local:")
+  slots.forEach(({el,path,key,label},i)=>{
+    const item=items[i]
     el.disabled=!item
-    key.textContent=item?(buttons&(1<<(i+1))?i+1:"·"):"—"
+    key.textContent=item&&(buttons&(1<<(i+1)))?String(i+1):""
     label.textContent=item?.name||""
-    source.textContent=!item?"":local?"本地":"服务器"
-    el.classList.toggle("local",!!local)
     path.classList.toggle("empty",!item)
     el.setAttribute("aria-label",item?String(i+1)+" "+item.name:"空位")
   })
   highlight(slots.findIndex(({el,path})=>el.matches(":hover")||path.matches(":hover")))
 }
-$("stop").onclick=()=>input(0)
 $("prev").onclick=()=>input(10)
 $("next").onclick=()=>input(11)
 window.addEventListener("contextmenu",e=>{e.preventDefault();input(9)})
