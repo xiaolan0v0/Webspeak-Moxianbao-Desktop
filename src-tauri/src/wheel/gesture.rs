@@ -52,6 +52,47 @@ impl Trigger {
     pub fn held(self, key_down: bool, mods: u32) -> bool {
         key_down && mods & self.mods == self.mods
     }
+    pub fn released_by(self, vk: u16) -> bool {
+        let modifier = match vk {
+            VK_MENU | VK_LMENU | VK_RMENU => MOD_ALT,
+            VK_CONTROL | VK_LCONTROL | VK_RCONTROL => MOD_CONTROL,
+            VK_SHIFT | VK_LSHIFT | VK_RSHIFT => MOD_SHIFT,
+            _ => 0,
+        };
+        self.key == vk || self.mods & modifier != 0
+    }
+}
+
+// WM_HOTKEY is positive evidence of a press. A background process can see
+// zero from GetAsyncKeyState throughout a real hold. In that case only the
+// matching device key-up may finish the gesture. A reliable async reading
+// can still cover devices that do not produce a Raw Input release.
+#[derive(Default)]
+pub struct Hold {
+    pub released: bool,
+    seen_down: bool,
+    missing_since: Option<Duration>,
+}
+
+impl Hold {
+    pub fn sample(&mut self, raw: bool, held: bool, elapsed: Duration) -> bool {
+        if self.released {
+            return false;
+        }
+        if held {
+            self.seen_down = true;
+            self.missing_since = None;
+            return true;
+        }
+        if raw && !self.seen_down {
+            return true;
+        }
+        let since = self.missing_since.get_or_insert(elapsed);
+        elapsed.saturating_sub(*since) < Duration::from_millis(if raw { 55 } else { 24 })
+    }
+    pub fn waiting_for_up(&self) -> bool {
+        self.missing_since.is_some()
+    }
 }
 
 pub fn step(visible: bool, elapsed: Duration, held: bool, cancelled: bool, slot: u8) -> Step {
@@ -157,6 +198,36 @@ mod tests {
             Trigger::new("Ctrl+KeyZ".parse().unwrap()).unwrap().key,
             VK_Z
         );
+    }
+
+    #[test]
+    fn background_zero_is_not_a_release() {
+        let trigger = Trigger::new("Alt+Digit1".parse().unwrap()).unwrap();
+        let mut hold = Hold::default();
+        for ms in [0, 10, 90, 160, 500, 1400] {
+            assert!(hold.sample(true, false, Duration::from_millis(ms)));
+        }
+        assert!(!trigger.released_by(VK_2));
+        assert!(!trigger.released_by(VK_CONTROL));
+        assert!(trigger.released_by(VK_LMENU));
+        assert!(trigger.released_by(VK_RMENU));
+        hold.released = trigger.released_by(VK_1);
+        assert!(!hold.sample(true, true, Duration::from_millis(1401)));
+    }
+
+    #[test]
+    fn transient_gaps_do_not_commit_a_selection() {
+        let mut hold = Hold::default();
+        let mut sample = |ms, down| hold.sample(true, down, Duration::from_millis(ms));
+        assert!(sample(20, true));
+        assert!(sample(100, false));
+        assert!(sample(133, false));
+        assert!(sample(145, true));
+        assert!(sample(240, false));
+        assert!(!sample(300, false));
+        let mut fallback = Hold::default();
+        assert!(fallback.sample(false, false, Duration::ZERO));
+        assert!(!fallback.sample(false, false, Duration::from_millis(30)));
     }
 
     #[test]

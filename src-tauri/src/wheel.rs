@@ -2,7 +2,7 @@
 mod gesture;
 #[cfg(test)]
 mod hold_test;
-use gesture::{Aim, Step, Trigger};
+use gesture::{Aim, Hold, Step, Trigger};
 use std::{
     cell::RefCell,
     mem::size_of,
@@ -95,7 +95,9 @@ struct Active {
     app: AppHandle,
     session: u32,
     foreground: HWND,
-    previous: Option<RAWINPUTDEVICE>,
+    mouse: Option<RAWINPUTDEVICE>,
+    keyboard: Option<RAWINPUTDEVICE>,
+    hold: Hold,
     registered: u32,
     selection: SelectionKeys,
     start: Instant,
@@ -119,13 +121,24 @@ fn emit(state: &Active, code: i32) {
 
 // Called on the native UI thread, which also owns ACTIVE and the wheel HWND.
 pub fn begin_hold(app: &AppHandle, key: Shortcut) -> tauri::Result<()> {
+    // Repeated WM_HOTKEY notifications must not interrupt the pending
+    // threshold or hide, move and re-create the wheel under the pointer.
+    if ACTIVE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| st.trigger.is_some_and(|t| t.id == key.id()) && !st.hold.released)
+    }) {
+        return Ok(());
+    }
     let session = NATIVE | NEXT.fetch_add(1, Ordering::Relaxed);
     super::desktop::show_wheel(app, session, Some(key))
 }
 
-// Preserve any raw mouse registration already made by the host runtime.
-// Never request keyboard input, suppress legacy input or change cursor capture.
-unsafe fn mouse(hwnd: HWND) -> Option<RAWINPUTDEVICE> {
+// Save and restore Tao's original registration for each device. The keyboard
+// is requested only between the configured hotkey and its release/cancel.
+const MOUSE: u16 = 2;
+const KEYBOARD: u16 = 6;
+unsafe fn temporary_input(hwnd: HWND, usage: u16) -> Option<RAWINPUTDEVICE> {
     let size = size_of::<RAWINPUTDEVICE>() as u32;
     let mut devices = [RAWINPUTDEVICE::default(); 64];
     let mut count = devices.len() as u32;
@@ -133,17 +146,17 @@ unsafe fn mouse(hwnd: HWND) -> Option<RAWINPUTDEVICE> {
     let old = devices
         .get(..n)?
         .iter()
-        .find(|d| d.usUsagePage == 1 && d.usUsage == 2)
+        .find(|d| d.usUsagePage == 1 && d.usUsage == usage)
         .copied()
         .unwrap_or(RAWINPUTDEVICE {
             usUsagePage: 1,
-            usUsage: 2,
+            usUsage: usage,
             dwFlags: RIDEV_REMOVE,
             hwndTarget: null_mut(),
         });
     let request = RAWINPUTDEVICE {
         usUsagePage: 1,
-        usUsage: 2,
+        usUsage: usage,
         dwFlags: RIDEV_INPUTSINK,
         hwndTarget: hwnd,
     };
@@ -158,7 +171,7 @@ unsafe fn detach(hwnd: HWND) -> Option<Active> {
             UnregisterHotKey(hwnd, (ID + i) as i32);
         }
     }
-    if let Some(previous) = state.previous {
+    for previous in [state.mouse, state.keyboard].into_iter().flatten() {
         RegisterRawInputDevices(&previous, 1, size_of::<RAWINPUTDEVICE>() as u32);
     }
     RemoveWindowSubclass(hwnd, Some(messages), ID);
@@ -222,32 +235,53 @@ fn cursor() -> Option<POINT> {
     (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
 }
 
-fn valid_focus(state: &Active, hwnd: HWND) -> bool {
-    let fg = unsafe { GetForegroundWindow() };
-    !fg.is_null() && (fg == state.foreground || fg == hwnd)
+fn valid_focus(state: &mut Active, hwnd: HWND, fg: HWND) -> bool {
+    if fg.is_null() {
+        return state.foreground.is_null();
+    }
+    if state.foreground.is_null() && fg != hwnd {
+        state.foreground = fg;
+    }
+    fg == state.foreground || fg == hwnd
 }
 
 unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
     let elapsed = st.start.elapsed();
-    let cancelled =
-        elapsed >= TTL || !valid_focus(st, hwnd) || (st.visible && IsWindowVisible(hwnd) == 0);
-    if cancelled {
+    if elapsed >= TTL || (st.visible && IsWindowVisible(hwnd) == 0) {
+        return Step::Cancel;
+    }
+    // Windows may return NULL for one frame during activation. Never commit
+    // or restart a wheel in that gap. A real foreground switch still cancels.
+    let fg = GetForegroundWindow();
+    if fg.is_null() && !st.foreground.is_null() && !st.hold.released {
+        return Step::Wait;
+    }
+    if !valid_focus(st, hwnd, fg) {
         return Step::Cancel;
     }
     let mods = modifiers();
     if let Some(trigger) = st.trigger {
         // Absolute pointing devices and environments without Raw Input can
         // still use deltas from their starting desktop cursor position.
-        if st.visible && !st.relative {
+        if st.visible && !st.relative && !st.hold.released {
             if let Some(p) = cursor() {
                 if let Some(old) = st.cursor.replace(p) {
                     st.aim.motion(p.x - old.x, p.y - old.y);
                 }
             }
         }
-        let held = trigger.held(down(trigger.key), mods);
+        let held = st.hold.sample(
+            st.keyboard.is_some(),
+            trigger.held(down(trigger.key), mods),
+            elapsed,
+        );
         let cancel = down(VK_ESCAPE) || down(VK_RBUTTON) || down(VK_TAB) || (mods & MOD_WIN != 0);
         let step = gesture::step(st.visible, elapsed, held, cancel, st.aim.slot);
+        // A short tap near the threshold should never flash while waiting
+        // for a second sample on a keyboard without key-up notifications.
+        if step == Step::Open && st.hold.waiting_for_up() {
+            return Step::Wait;
+        }
         if step != Step::Wait || !st.visible {
             return step;
         }
@@ -266,7 +300,7 @@ unsafe fn show(hwnd: HWND) {
     let inputs = ACTIVE.with(|slot| {
         let mut active = slot.borrow_mut();
         let st = active.as_mut()?;
-        st.previous = mouse(hwnd);
+        st.mouse = temporary_input(hwnd, MOUSE);
         st.cursor = cursor();
         let mods = st.trigger.map_or(0, |t| t.mods);
         for (i, &key) in KEYS.iter().enumerate() {
@@ -286,7 +320,7 @@ unsafe fn show(hwnd: HWND) {
             (
                 st.session,
                 available(st.registered),
-                st.previous.is_some(),
+                st.mouse.is_some(),
                 st.trigger.map(|t| t.id),
             ),
         ))
@@ -314,6 +348,18 @@ unsafe fn show(hwnd: HWND) {
         let _ = app.emit_to("wheel", "wheel-show", inputs);
     }
     let _ = app.emit_to("main", "wheel-inputs", inputs);
+}
+
+fn key_up(key: u16) {
+    ACTIVE.with(|slot| {
+        let mut active = slot.borrow_mut();
+        let Some(st) = active.as_mut() else {
+            return;
+        };
+        if st.trigger.is_some_and(|t| t.released_by(key)) {
+            st.hold.released = true;
+        }
+    });
 }
 
 unsafe extern "system" fn messages(
@@ -351,7 +397,10 @@ unsafe extern "system" fn messages(
             ACTIVE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     let index = wp - ID;
-                    if st.registered & (1 << index) != 0 && valid_focus(st, hwnd) {
+                    if !st.hold.released
+                        && st.registered & (1 << index) != 0
+                        && valid_focus(st, hwnd, GetForegroundWindow())
+                    {
                         if let Some(code) = st.selection.hotkey(index) {
                             select(st, code);
                         }
@@ -370,6 +419,12 @@ unsafe extern "system" fn messages(
                 &mut len,
                 size_of::<RAWINPUTHEADER>() as u32,
             );
+            if n != u32::MAX && raw.header.dwType == RIM_TYPEKEYBOARD {
+                let keyboard = raw.data.keyboard;
+                if u32::from(keyboard.Flags) & RI_KEY_BREAK != 0 {
+                    key_up(keyboard.VKey);
+                }
+            }
             if n != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
                 let mouse = raw.data.mouse;
                 let button = mouse.Anonymous.Anonymous;
@@ -379,7 +434,8 @@ unsafe extern "system" fn messages(
                 } else {
                     ACTIVE.with(|s| {
                         let mut active = s.borrow_mut();
-                        let Some(st) = active.as_mut().filter(|st| st.visible) else {
+                        let Some(st) = active.as_mut().filter(|st| st.visible && !st.hold.released)
+                        else {
                             return;
                         };
                         if st.trigger.is_some()
@@ -436,7 +492,9 @@ pub fn attach(w: &WebviewWindow, session: u32, shortcut: Option<Shortcut>) -> ta
             app,
             session,
             foreground: GetForegroundWindow(),
-            previous: None,
+            mouse: None,
+            keyboard: trigger.and_then(|_| temporary_input(hwnd, KEYBOARD)),
+            hold: Hold::default(),
             registered: 0,
             selection: SelectionKeys::default(),
             start: Instant::now(),

@@ -264,17 +264,17 @@ function closeWheel(){
   layers.postMessage({kind:"wheel",session,state:null})
   if(back&&!$("panel").open)$("panel").showModal()
 }
-function openWheel(preview=false,returnToPanel=false,nativeId=null,hold=false){
+function openWheel(preview=false,returnToPanel=false,native=null){
   if(wheel){
     closeWheel()
-    if(nativeId===null)return
+    if(!native)return
   }
   if(!preview&&!connected())return notice("请先加入语音频道")
   endDemo()
-  const session=nativeId??++sequence
-  wheel={session,hold,preview:preview||!library.length,returnToPanel,buttons:0,...wheelPage()}
+  const session=native?.session??++sequence
+  wheel={session,preview:preview||!library.length,returnToPanel,buttons:0,...native,...wheelPage()}
   lastScroll=null
-  if(nativeId===null)display("wheel",true,false,{session})
+  if(!native)display("wheel",true,false,{session})
   wheelTimer=setTimeout(closeWheel,15000)
   renderWheel();warm()
 }
@@ -376,7 +376,7 @@ async function initKeys(){
         display("wheel",false,false,{session:id})
         return
       }
-      openWheel(trigger==null||$("panel").open||!connected(),false,id,trigger!=null)
+      return openWheel(trigger==null||$("panel").open||!connected(),false,{session:id,buttons,raw,hold:trigger!=null})
     }
     if(wheel?.session!==id)return
     Object.assign(wheel,{buttons,raw});renderWheel()

@@ -41,7 +41,9 @@ function highlight(index){
 }
 for(let i=0;i<8;i++)slots.push(create(i))
 function paint(state){
-  current=state;document.body.hidden=!state
+  current=state
+  const hidden=!state
+  if(document.body.hidden!==hidden)document.body.hidden=hidden
   clearTimeout(expiry)
   if(!state)return
   document.body.classList.toggle("hold",!!state.hold)

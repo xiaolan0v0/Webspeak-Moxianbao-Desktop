@@ -299,17 +299,21 @@ pub(crate) fn run(probe: fn(&AppHandle), fixture: Option<&'static str>) {
             let mut main =
                 WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()));
             if let Some(source) = fixture {
-                main = main.on_web_resource_request(move |request, response| {
-                    if request.uri().path() == "/shell.mjs" {
-                        let original = String::from_utf8_lossy(response.body());
-                        let script = original
-                            .split_once("$(\"site\").onload=connect")
-                            .map(|(shell, _)| format!("{shell}\n{source}"))
-                            .unwrap_or_default();
-                        response.headers_mut().remove("content-length");
-                        *response.body_mut() = script.into_bytes().into();
-                    }
-                });
+                // Even a hidden WebView can briefly claim activation on startup.
+                main = main
+                    .focused(false)
+                    .focusable(false)
+                    .on_web_resource_request(move |request, response| {
+                        if request.uri().path() == "/shell.mjs" {
+                            let original = String::from_utf8_lossy(response.body());
+                            let script = original
+                                .split_once("$(\"site\").onload=connect")
+                                .map(|(shell, _)| format!("{shell}\n{source}"))
+                                .unwrap_or_default();
+                            response.headers_mut().remove("content-length");
+                            *response.body_mut() = script.into_bytes().into();
+                        }
+                    });
             }
             main.data_directory(profile)
                 .visible(false)
