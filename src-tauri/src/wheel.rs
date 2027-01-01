@@ -1,4 +1,5 @@
 //! Selection shortcuts and mouse input belong to the visible wheel only.
+mod confirm;
 mod gesture;
 #[cfg(test)]
 mod hold_test;
@@ -97,6 +98,8 @@ struct Active {
     foreground: HWND,
     mouse: Option<RAWINPUTDEVICE>,
     keyboard: Option<RAWINPUTDEVICE>,
+    watch: Option<confirm::Watch>,
+    left_down: bool,
     hold: Hold,
     registered: u32,
     selection: SelectionKeys,
@@ -164,8 +167,9 @@ unsafe fn temporary_input(hwnd: HWND, usage: u16) -> Option<RAWINPUTDEVICE> {
 }
 
 unsafe fn detach(hwnd: HWND) -> Option<Active> {
-    let state = ACTIVE.with(|slot| slot.take())?;
+    let mut state = ACTIVE.with(|slot| slot.take())?;
     KillTimer(hwnd, ID);
+    drop(state.watch.take());
     for i in 0..KEYS.len() {
         if state.registered & (1 << i) != 0 {
             UnregisterHotKey(hwnd, (ID + i) as i32);
@@ -252,7 +256,14 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
     }
     // Windows may return NULL for one frame during activation. Never commit
     // or restart a wheel in that gap. A real foreground switch still cancels.
-    let fg = GetForegroundWindow();
+    let fg = match confirm::pending() {
+        Some(confirm::End::Cancel) => return Step::Cancel,
+        Some(confirm::End::Confirm(fg)) => {
+            st.hold.released = true;
+            fg
+        }
+        None => GetForegroundWindow(),
+    };
     if fg.is_null() && !st.foreground.is_null() && !st.hold.released {
         return Step::Wait;
     }
@@ -261,6 +272,12 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
     }
     let mods = modifiers();
     if let Some(trigger) = st.trigger {
+        if st.visible {
+            // Do not commit if the mouse was already down before opening.
+            let left = down(VK_LBUTTON);
+            st.hold.released |= left && !st.left_down;
+            st.left_down = left;
+        }
         // Absolute pointing devices and environments without Raw Input can
         // still use deltas from their starting desktop cursor position.
         if st.visible && !st.relative && !st.hold.released {
@@ -271,7 +288,7 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
             }
         }
         let held = st.hold.sample(
-            st.keyboard.is_some(),
+            st.keyboard.is_some() || st.watch.as_ref().is_some_and(confirm::Watch::has_keyboard),
             trigger.held(down(trigger.key), mods),
             elapsed,
         );
@@ -301,6 +318,10 @@ unsafe fn show(hwnd: HWND) {
         let mut active = slot.borrow_mut();
         let st = active.as_mut()?;
         st.mouse = temporary_input(hwnd, MOUSE);
+        if let Some(watch) = st.watch.as_mut() {
+            st.left_down = down(VK_LBUTTON);
+            watch.watch_buttons();
+        }
         st.cursor = cursor();
         let mods = st.trigger.map_or(0, |t| t.mods);
         for (i, &key) in KEYS.iter().enumerate() {
@@ -398,6 +419,7 @@ unsafe extern "system" fn messages(
                 if let Some(st) = s.borrow_mut().as_mut() {
                     let index = wp - ID;
                     if !st.hold.released
+                        && confirm::pending().is_none()
                         && st.registered & (1 << index) != 0
                         && valid_focus(st, hwnd, GetForegroundWindow())
                     {
@@ -434,10 +456,15 @@ unsafe extern "system" fn messages(
                 } else {
                     ACTIVE.with(|s| {
                         let mut active = s.borrow_mut();
-                        let Some(st) = active.as_mut().filter(|st| st.visible && !st.hold.released)
-                        else {
+                        let Some(st) = active.as_mut().filter(|st| {
+                            st.visible && !st.hold.released && confirm::pending().is_none()
+                        }) else {
                             return;
                         };
+                        if st.trigger.is_some() && flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+                            confirm::confirm();
+                            return;
+                        }
                         if st.trigger.is_some()
                             && mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0
                             && (mouse.lLastX != 0 || mouse.lLastY != 0)
@@ -494,6 +521,8 @@ pub fn attach(w: &WebviewWindow, session: u32, shortcut: Option<Shortcut>) -> ta
             foreground: GetForegroundWindow(),
             mouse: None,
             keyboard: trigger.and_then(|_| temporary_input(hwnd, KEYBOARD)),
+            watch: trigger.map(confirm::Watch::start),
+            left_down: false,
             hold: Hold::default(),
             registered: 0,
             selection: SelectionKeys::default(),

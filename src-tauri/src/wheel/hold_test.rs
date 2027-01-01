@@ -109,6 +109,40 @@ fn close(app: &AppHandle, wheel: &WebviewWindow, keys: &'static [u16]) {
     eprintln!("wheel closed after {:.1?}", start.elapsed());
 }
 
+// Model a background desktop with no readable async key state. Supply only
+// relative motion, never a mouse event targeted at the wheel WebView.
+fn background_selection(app: &AppHandle, wheel: &WebviewWindow) {
+    input(app, &[]);
+    notify_hotkey();
+    wait_for_state(
+        wheel,
+        "!document.body.hidden && document.body.classList.contains('hold')",
+    );
+    move_by(app, 60, 0);
+    wait_for_state(
+        wheel,
+        "document.querySelector('.slot.active kbd')?.textContent==='3'",
+    );
+}
+
+fn check_hooks(app: &AppHandle, expected: bool) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let active = ACTIVE.with(|s| {
+            s.borrow()
+                .as_ref()
+                .and_then(|st| st.watch.as_ref())
+                .is_some_and(|w| w.has_keyboard() && w.has_buttons())
+        });
+        tx.send((active, confirm::pending().is_none())).unwrap();
+    })
+    .unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        (expected, true)
+    );
+}
+
 fn probe(app: &AppHandle) {
     wait_for(
         app,
@@ -213,8 +247,7 @@ fn probe(app: &AppHandle) {
     // Model a background keyboard whose async state is unavailable.
     // Only a matching key-up should end the hold. Keep the actual window
     // and hotkey dispatch active through the full auto-repeat interval.
-    app.run_on_main_thread(|| INPUT.with(|i| i.set(None)))
-        .unwrap();
+    input(app, &[]);
     let start = Instant::now();
     notify_hotkey();
     wait_for_state(
@@ -250,7 +283,9 @@ fn probe(app: &AppHandle) {
     );
     assert_eq!(read(&main, "actions.length"), "2");
     let release = Instant::now();
-    app.run_on_main_thread(|| key_up(VK_LMENU)).unwrap();
+    check_hooks(app, true);
+    app.run_on_main_thread(|| confirm::key(WM_SYSKEYUP, VK_LMENU))
+        .unwrap();
     wait_for_state(&main, "actions.length===3 && actions[2].key==='server:4'");
     assert!(!wheel.is_visible().unwrap());
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
@@ -258,6 +293,48 @@ fn probe(app: &AppHandle) {
         "20 repeats in background, no focus change, matching key-up committed once in {:.1?}",
         release.elapsed()
     );
+    check_hooks(app, false);
+
+    background_selection(app, &wheel);
+    app.run_on_main_thread(|| {
+        confirm::button(WM_LBUTTONDOWN);
+        confirm::button(WM_LBUTTONDOWN);
+        confirm::key(WM_SYSKEYUP, VK_1);
+    })
+    .unwrap();
+    wait_for_state(&main, "actions.length===4 && actions[3].key==='server:2'");
+    wait_for_state(&wheel, "document.body.hidden");
+    assert!(!wheel.is_visible().unwrap());
+    check_hooks(app, false);
+    eprintln!("background left click, duplicate click and release committed once");
+
+    for cancel in [true, false] {
+        background_selection(app, &wheel);
+        app.run_on_main_thread(move || {
+            if cancel {
+                confirm::button(WM_RBUTTONDOWN);
+            } else {
+                confirm::key(WM_SYSKEYDOWN, VK_ESCAPE);
+            }
+            confirm::key(WM_KEYUP, VK_1);
+        })
+        .unwrap();
+        wait_for_state(&wheel, "document.body.hidden");
+        assert!(!wheel.is_visible().unwrap());
+        assert_eq!(read(&main, "actions.length"), "4");
+    }
+    eprintln!("background right click and Escape cancelled without waiting for timeout");
+
+    background_selection(app, &wheel);
+    wheel
+        .eval("window.dispatchEvent(new MouseEvent('mousedown',{button:0}))")
+        .unwrap();
+    wait_for_state(&main, "actions.length===5 && actions[4].key==='server:2'");
+    wait_for_state(&wheel, "document.body.hidden");
+    assert!(!wheel.is_visible().unwrap());
+    check_hooks(app, false);
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    eprintln!("in-window click fallback confirmed the same slot with no focus change");
 }
 
 #[test]

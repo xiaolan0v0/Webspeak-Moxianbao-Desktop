@@ -100,6 +100,7 @@ layers.onmessage=({data})=>{
   if(data?.ready==="wheel"){cacheWheel();renderWheel()}
   if(data?.kind==="wheel-input"&&wheel&&data.session===wheel.session&&data.page===wheel.page){
     if(data.code===12||data.code===13)turn(data.code===12?-1:1,"dom")
+    else if(wheel.hold&&data.confirm)confirmWheel(data.session,data.code)
     else if(!wheel.hold||data.code===9)control(data.code)
   }
   if(!demo&&opts&&data?.kind==="lyric-ui"){
@@ -289,6 +290,11 @@ function turn(dir,source){
   Object.assign(wheel,pageOf(library,wheel.page+dir))
   page=wheel.page;renderWheel();warm()
 }
+// Native and WebView confirmations may both arrive for a single click.
+function confirmWheel(session,slot){
+  const code=releaseSlot(wheel,session,slot)
+  if(code!==null)control(code)
+}
 function control(code){
   if(!wheel)return
   if(code===9)return closeWheel()
@@ -382,10 +388,7 @@ async function initKeys(){
     Object.assign(wheel,{buttons,raw});renderWheel()
   })
   await listen("wheel-control",({payload:[id,code]})=>{if(wheel?.session===id)control(code)})
-  await listen("wheel-release",({payload:[id,slot]})=>{
-    const code=releaseSlot(wheel,id,slot)
-    if(code!==null)control(code)
-  })
+  await listen("wheel-release",({payload:[id,slot]})=>confirmWheel(id,slot))
   await register(cfg.wheel,cfg.enabled);showStatus()
   if(stored?.wheel&&stored.wheel!==cfg.wheel){
     save()

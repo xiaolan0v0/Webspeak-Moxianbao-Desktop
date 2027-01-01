@@ -2,8 +2,8 @@ const bus=new BroadcastChannel("mxb.desktop.v1")
 const $=id=>document.getElementById(id)
 let current=null,expiry,cached,aimSession,aimSlot=0
 const slots=[]
-function input(code){
-  if(current&&(!current.pending||code===9))bus.postMessage({kind:"wheel-input",session:current.session,page:current.page,code})
+function input(code,confirm=false){
+  if(current&&(!current.pending||code===9))bus.postMessage({kind:"wheel-input",session:current.session,page:current.page,code,confirm})
 }
 function point(index,r,offset=0){
   const angle=(index*45+offset-90)*Math.PI/180
@@ -66,6 +66,12 @@ function paint(state){
 }
 $("prev").onclick=()=>input(10)
 $("next").onclick=()=>input(11)
+window.addEventListener("mousedown",e=>{
+  if(!current?.hold)return
+  if(e.button===0||e.button===2)e.preventDefault()
+  if(e.button===2)input(9)
+  if(e.button===0)input(aimSession===current.session?aimSlot:0,true)
+})
 window.addEventListener("contextmenu",e=>{e.preventDefault();input(9)})
 window.addEventListener("wheel",e=>{e.preventDefault();if(e.deltaY&&!(current?.hold&&current.raw))input(e.deltaY<0?12:13)},{passive:false})
 bus.onmessage=({data})=>{
