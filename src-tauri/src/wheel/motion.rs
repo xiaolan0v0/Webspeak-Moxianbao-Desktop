@@ -130,11 +130,7 @@ impl Motion {
         if (x, y) == (0, 0) {
             return;
         }
-        if self.trail.as_ref().is_some_and(|t| t.anchored) {
-            aim.recentered_motion(x, y);
-        } else {
-            aim.motion(x, y);
-        }
+        aim.motion(x, y);
     }
 
     fn sample(&mut self) -> (i32, i32) {
@@ -321,6 +317,40 @@ mod tests {
     }
 
     #[test]
+    fn free_cursor_and_returning_game_cursor_track_the_same_strokes() {
+        let origin = POINT { x: 960, y: 540 };
+        let mut free = Trail::new(origin, false, 100);
+        let mut game = Trail::new(origin, true, 100);
+        let (mut desktop_aim, mut game_aim) = (Aim::default(), Aim::default());
+        let mut pos = origin;
+        for (i, (dx, dy)) in [
+            (3, 0),
+            (1, 0),
+            (50, 0),
+            (0, 1),
+            (0, 1),
+            (-2, 1),
+            (0, -8),
+            (-15, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pos.x += dx;
+            pos.y += dy;
+            let (x, y) = free.step(pos);
+            desktop_aim.motion(x, y);
+            let t = 101 + 2 * i as u32;
+            let (x, y) = game.history(&[
+                point(origin.x, origin.y, t + 1),
+                point(origin.x + dx, origin.y + dy, t),
+            ]);
+            game_aim.motion(x, y);
+            assert_eq!(desktop_aim.pointer(), game_aim.pointer());
+        }
+    }
+
+    #[test]
     fn stationary_game_cursor_can_aim_in_all_eight_directions() {
         for (i, (dx, dy)) in [
             (0, -4),
@@ -340,7 +370,7 @@ mod tests {
             for frame in 0..8 {
                 let t = 101 + frame * 2;
                 let (x, y) = trail.history(&[point(960, 540, t + 1), point(960 + dx, 540 + dy, t)]);
-                aim.recentered_motion(x, y);
+                aim.motion(x, y);
             }
             assert_eq!(aim.slot, i as u8 + 1);
         }

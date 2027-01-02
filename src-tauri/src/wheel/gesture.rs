@@ -141,6 +141,11 @@ pub struct Aim {
 }
 
 impl Aim {
+    // One response curve for raw input, a free cursor and game cursor history.
+    const ENGAGE: f64 = 4.0;
+    const NEUTRAL: f64 = 16.0 / 5.5;
+    const MAX_REACH: f64 = 12.0;
+
     // Apply boundary hysteresis only to selection. Clamping the arrow at a
     // seam would stall rotation briefly and then jump into the next wedge.
     pub fn pointer(&self) -> (u8, f64) {
@@ -168,32 +173,36 @@ impl Aim {
     }
 
     pub fn motion(&mut self, dx: i32, dy: i32) {
-        self.advance(f64::from(dx), f64::from(dy), 100.0);
-    }
-
-    // A recentered game's cursor history consists of small screen-space
-    // excursions, not hardware counts. Four pixels engage the wheel, twelve
-    // saturate it, and reversing from one extreme needs at most sixteen.
-    pub fn recentered_motion(&mut self, dx: i32, dy: i32) {
-        const GAIN: f64 = 22.0 / 4.0;
-        self.advance(f64::from(dx) * GAIN, f64::from(dy) * GAIN, 12.0 * GAIN);
-    }
-
-    fn advance(&mut self, dx: f64, dy: f64, limit: f64) {
+        let (dx, dy) = (f64::from(dx), f64::from(dy));
+        let (old_x, old_y) = (self.x, self.y);
         self.x += dx;
         self.y += dy;
         let radius = self.x.hypot(self.y);
         // A small amount of hand jitter shouldn't replace a number selection.
-        if radius < 22.0 {
-            if !self.digit && radius < 16.0 {
+        if radius < Self::ENGAGE {
+            if !self.digit && radius < Self::NEUTRAL {
                 self.slot = 0;
             }
             return;
         }
-        if radius > limit {
-            self.x *= limit / radius;
-            self.y *= limit / radius;
+        // Retain reach for returning to the center or crossing it. For a turn,
+        // use the same lever arm as at initial engagement, so pushing farther
+        // outward never makes the same tangential stroke less responsive.
+        let mut length = radius;
+        if self.slot != 0 && !self.digit {
+            let reach = old_x.hypot(old_y);
+            let (ux, uy) = (old_x / reach, old_y / reach);
+            let forward = reach + ux * dx + uy * dy;
+            if forward > Self::ENGAGE {
+                let tangent = ux * dy - uy * dx;
+                self.x = ux * Self::ENGAGE - uy * tangent;
+                self.y = uy * Self::ENGAGE + ux * tangent;
+                length = Self::ENGAGE.hypot(tangent);
+            }
         }
+        let scale = radius.min(Self::MAX_REACH) / length;
+        self.x *= scale;
+        self.y *= scale;
         // Clockwise from twelve o'clock. Keep a 3-degree margin at a seam.
         let angle = self.angle();
         if !self.digit && self.slot > 0 {
@@ -302,14 +311,14 @@ mod tests {
     #[test]
     fn directions_match_the_rendered_wheel_and_recenter() {
         for (i, (x, y)) in [
-            (0, -45),
-            (45, -45),
-            (45, 0),
-            (45, 45),
-            (0, 45),
-            (-45, 45),
-            (-45, 0),
-            (-45, -45),
+            (0, -8),
+            (8, -8),
+            (8, 0),
+            (8, 8),
+            (0, 8),
+            (-8, 8),
+            (-8, 0),
+            (-8, -8),
         ]
         .into_iter()
         .enumerate()
@@ -323,58 +332,86 @@ mod tests {
     }
 
     #[test]
+    fn turning_is_independent_of_reach_and_outward_pressure() {
+        for (x, y) in [
+            (0, -1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (-1, 1),
+            (-1, 0),
+            (-1, -1),
+        ] {
+            for turn in [-2, -1, 1, 2] {
+                let stroke = |reach, push| {
+                    let mut aim = Aim::default();
+                    aim.motion(x * reach, y * reach);
+                    aim.motion(x * push - y * turn, y * push + x * turn);
+                    aim.pointer()
+                };
+                let initial = stroke(4, 0);
+                for reach in [4, 6, 9, 12, 80, 5000] {
+                    assert_eq!(stroke(reach, 0), initial);
+                    assert_eq!(stroke(reach, 100), initial);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pointer_moves_within_the_wedge_and_tracks_digit_selection() {
         let mut aim = Aim::default();
-        aim.motion(-10, -60);
+        aim.motion(-1, -6);
         assert_eq!(aim.pointer(), (1, 350.5));
-        aim.motion(20, 0);
-        assert_eq!(aim.pointer(), (1, 9.5));
-        aim.motion(17, 0);
-        assert_eq!(aim.pointer(), (1, 24.2));
-        aim.motion(2, 0);
-        assert_eq!(aim.pointer(), (2, 25.8));
+        aim.motion(1, 6);
+        assert_eq!(aim.pointer(), (0, 0.0));
+        aim.motion(0, -60);
+        aim.motion(1, 0);
+        assert_eq!(aim.pointer(), (1, 14.0));
+        aim.motion(1, -1);
+        assert_eq!(aim.pointer(), (1, 24.3));
+        aim.motion(1, 0);
+        assert_eq!(aim.pointer(), (2, 37.2));
         aim.select(7);
         aim.motion(2, 0);
         assert_eq!(aim.pointer(), (7, 270.0));
     }
 
     #[test]
-    fn centered_game_uses_short_strokes_for_selection_reversal_and_cancel() {
+    fn short_strokes_select_reverse_and_cancel() {
         let mut aim = Aim::default();
-        aim.recentered_motion(3, 0);
+        aim.motion(3, 0);
         assert_eq!(aim.slot, 0);
-        aim.recentered_motion(1, 0);
+        aim.motion(1, 0);
         assert_eq!(aim.slot, 3);
-        aim.recentered_motion(400, 0);
-        aim.recentered_motion(-16, 0);
+        aim.motion(400, 0);
+        aim.motion(-16, 0);
         assert_eq!(aim.slot, 7);
-        aim.recentered_motion(4, 0);
+        aim.motion(4, 0);
         assert_eq!(aim.slot, 0);
         aim.select(5);
-        aim.recentered_motion(1, -1);
+        aim.motion(1, -1);
         assert_eq!(aim.slot, 5);
-        let mut desktop = Aim::default();
-        desktop.motion(16, 0);
-        assert_eq!(desktop.slot, 0);
     }
 
     #[test]
     fn jitter_dead_zone_and_flicks() {
         let mut aim = Aim::default();
-        aim.motion(7, -5);
+        aim.motion(2, -2);
         assert_eq!(aim.slot, 0);
         aim.select(5);
         aim.motion(-2, 1);
         assert_eq!(aim.slot, 5);
         aim.motion(2, -80);
         assert_eq!(aim.slot, 1);
-        aim.motion(34, 0);
+        aim.motion(1, 0);
         assert_eq!(aim.slot, 1);
-        aim.motion(6, 0);
+        aim.motion(1, 0);
         assert_eq!(aim.slot, 2);
         aim.motion(-3000, 0);
         assert_eq!(aim.slot, 7);
-        aim.motion(100, 0);
+        aim.motion(12, 0);
         assert_eq!(aim.slot, 0);
     }
 }
