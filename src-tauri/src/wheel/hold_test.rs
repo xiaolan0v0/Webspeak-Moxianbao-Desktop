@@ -311,9 +311,9 @@ fn probe(app: &AppHandle) {
     eprintln!("rightward flick released slot 3, foreground unchanged");
 
     open(app, &wheel);
-    move_by(app, 0, -55);
+    move_by(app, 0, -100);
     wait_for_state(&wheel, "!!document.querySelector('.slot.active')");
-    move_by(app, 0, 55);
+    move_by(app, 0, 22);
     wait_for_state(&wheel, "!document.querySelector('.slot.active')");
     close(app, &wheel, &[]);
 
@@ -620,7 +620,7 @@ fn page_and_cancel_cases(app: &AppHandle, main: &WebviewWindow, wheel: &WebviewW
     app.run_on_main_thread(|| confirm::wheel_delta((-60i16 as u32) << 16))
         .unwrap();
     expect_page(4);
-    move_by(app, -60, 80);
+    move_by(app, -22, 80);
     wait_for_state(
         wheel,
         r#"!!document.querySelector('.slot.active:disabled:nth-child(5)')

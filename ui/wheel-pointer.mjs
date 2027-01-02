@@ -3,7 +3,7 @@ export function followAngle(angle,target,ms){
   const delta=(target-angle+540)%360-180
   // A short time constant for small corrections, faster for a big flick.
   // Integrate by elapsed time so a high refresh rate doesn't slow rotation.
-  const decay=Math.exp(-Math.max(0,ms)/27)
+  const decay=Math.exp(-Math.max(0,ms)/17)
   const left=delta*decay/(1+Math.abs(delta)*(1-decay)/60)
   if(Math.abs(left)<.12)return target
   return (target-left+360)%360

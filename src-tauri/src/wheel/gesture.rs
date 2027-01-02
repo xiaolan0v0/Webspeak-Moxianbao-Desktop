@@ -136,15 +136,15 @@ pub fn step(visible: bool, elapsed: Duration, held: bool, cancelled: bool, slot:
 pub struct Aim {
     x: f64,
     y: f64,
+    pull: f64,
     pub slot: u8,
     digit: bool,
 }
 
 impl Aim {
-    // Use the 0.2.18 desktop thresholds for every input path.
+    // Keep the 0.2.18 desktop entry and return thresholds on every path.
     const ENGAGE: f64 = 22.0;
     const NEUTRAL: f64 = 16.0;
-    const MAX_REACH: f64 = 100.0;
 
     // Apply boundary hysteresis only to selection. Clamping the arrow at a
     // seam would stall rotation briefly and then jump into the next wedge.
@@ -174,35 +174,62 @@ impl Aim {
 
     pub fn motion(&mut self, dx: i32, dy: i32) {
         let (dx, dy) = (f64::from(dx), f64::from(dy));
-        let (old_x, old_y) = (self.x, self.y);
-        self.x += dx;
-        self.y += dy;
-        let radius = self.x.hypot(self.y);
-        // A small amount of hand jitter shouldn't replace a number selection.
-        if radius < Self::ENGAGE {
-            if !self.digit && radius < Self::NEUTRAL {
-                self.slot = 0;
-            }
+        if dx == 0.0 && dy == 0.0 {
             return;
         }
-        // Retain reach for returning to the center or crossing it. For a turn,
-        // use the same lever arm as at initial engagement, so pushing farther
-        // outward never makes the same tangential stroke less responsive.
-        let mut length = radius;
-        if self.slot != 0 && !self.digit {
-            let reach = old_x.hypot(old_y);
-            let (ux, uy) = (old_x / reach, old_y / reach);
-            let forward = reach + ux * dx + uy * dy;
-            if forward > Self::ENGAGE {
-                let tangent = ux * dy - uy * dx;
-                self.x = ux * Self::ENGAGE - uy * tangent;
-                self.y = uy * Self::ENGAGE + ux * tangent;
-                length = Self::ENGAGE.hypot(tangent);
+        if self.slot == 0 || self.digit {
+            self.x += dx;
+            self.y += dy;
+            let radius = self.x.hypot(self.y);
+            if radius < Self::ENGAGE {
+                return;
+            }
+            // The first flick sets direction. Don't carry its overshoot
+            // into the next turn or make the user repay it on reversal.
+            self.x *= Self::ENGAGE / radius;
+            self.y *= Self::ENGAGE / radius;
+            self.pull = 0.0;
+        } else {
+            let reach = self.x.hypot(self.y);
+            let (ux, uy) = (self.x / reach, self.y / reach);
+            let radial = ux * dx + uy * dy;
+            let tangent = ux * dy - uy * dx;
+            // Within half a sector of the current ray, treat a stroke as
+            // a push/pull. Across the ray, preserve the actual arc instead
+            // of repeatedly projecting every step onto a new circle.
+            let straight = radial.abs() > (1.0 + std::f64::consts::SQRT_2) * tangent.abs();
+            if straight {
+                let forward = if radial < 0.0 {
+                    reach.min(Self::ENGAGE) + radial
+                } else {
+                    (reach + radial).min(reach.max(Self::ENGAGE))
+                };
+                self.x = ux * forward - uy * tangent;
+                self.y = uy * forward + ux * tangent;
+                if forward < -Self::ENGAGE {
+                    let scale = Self::ENGAGE / forward.hypot(tangent);
+                    self.x *= scale;
+                    self.y *= scale;
+                }
+            } else {
+                self.x += dx;
+                self.y += dy;
+            }
+            // A passing arc can skim the neutral zone. A deliberate pull
+            // still cancels at the original threshold.
+            self.pull = if straight && radial < 0.0 {
+                self.pull - radial
+            } else {
+                0.0
+            };
+            let radius = self.x.hypot(self.y);
+            if radius < Self::NEUTRAL * 0.5
+                || (radius < Self::NEUTRAL && self.pull >= Self::ENGAGE - Self::NEUTRAL)
+            {
+                self.slot = 0;
+                return;
             }
         }
-        let scale = radius.min(Self::MAX_REACH) / length;
-        self.x *= scale;
-        self.y *= scale;
         // Clockwise from twelve o'clock. Keep a 3-degree margin at a seam.
         let angle = self.angle();
         if !self.digit && self.slot > 0 {
@@ -311,14 +338,14 @@ mod tests {
     #[test]
     fn directions_match_the_rendered_wheel_and_recenter() {
         for (i, (x, y)) in [
-            (0, -45),
-            (45, -45),
-            (45, 0),
-            (45, 45),
-            (0, 45),
-            (-45, 45),
-            (-45, 0),
-            (-45, -45),
+            (0, -22),
+            (16, -16),
+            (22, 0),
+            (16, 16),
+            (0, 22),
+            (-16, 16),
+            (-22, 0),
+            (-16, -16),
         ]
         .into_iter()
         .enumerate()
@@ -364,16 +391,61 @@ mod tests {
         let mut aim = Aim::default();
         aim.motion(-10, -60);
         assert_eq!(aim.pointer(), (1, 350.5));
-        aim.motion(10, 60);
+        aim.motion(4, 22);
         assert_eq!(aim.pointer(), (0, 0.0));
+        let mut aim = Aim::default();
         aim.motion(0, -60);
         aim.motion(10, 0);
         assert_eq!(aim.pointer(), (1, 24.4));
         aim.motion(1, 0);
-        assert_eq!(aim.pointer(), (2, 26.8));
+        assert_eq!(aim.pointer(), (2, 26.6));
         aim.select(7);
         aim.motion(2, 0);
         assert_eq!(aim.pointer(), (7, 270.0));
+    }
+
+    #[test]
+    fn half_turns_follow_the_arc_in_both_directions() {
+        for steps in [12, 36, 90, 180] {
+            for radius in [18.0, 22.0, 32.0, 45.0, 60.0, 80.0] {
+                for direction in [-1.0, 1.0] {
+                    let mut aim = Aim::default();
+                    aim.motion(0, -250);
+                    let (mut x, mut y) = (0, -radius as i32);
+                    let mut previous = 0.0;
+                    for step in 1..=steps {
+                        let t = std::f64::consts::PI * f64::from(step) / f64::from(steps);
+                        let px = (direction * radius * t.sin()).round() as i32;
+                        let py = (-radius * t.cos()).round() as i32;
+                        aim.motion(px - x, py - y);
+                        (x, y) = (px, py);
+                        assert_ne!(aim.slot, 0, "lost arc at r={radius} n={steps} i={step}");
+                        let angle = (direction * aim.pointer().1).rem_euclid(360.0);
+                        assert!(
+                            angle + 1.0 >= previous,
+                            "backtracked at r={radius} n={steps} i={step}: {previous} -> {angle}"
+                        );
+                        previous = angle;
+                    }
+                    assert_eq!(aim.slot, 5, "r={radius} n={steps} end={previous}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overshoot_does_not_delay_a_pull_back_or_reversal() {
+        for push in [22, 55, 100, 2000] {
+            let mut aim = Aim::default();
+            aim.motion(0, -push);
+            aim.motion(0, -push);
+            aim.motion(0, 7);
+            assert_eq!(aim.slot, 0);
+            aim.motion(0, 37);
+            assert_eq!(aim.slot, 5);
+            aim.motion(0, -44);
+            assert_eq!(aim.slot, 1);
+        }
     }
 
     #[test]
@@ -388,7 +460,7 @@ mod tests {
         aim.motion(-1, 0);
         assert_eq!(aim.slot, 0);
         aim.motion(400, 0);
-        aim.motion(-122, 0);
+        aim.motion(-44, 0);
         assert_eq!(aim.slot, 7);
         aim.motion(22, 0);
         assert_eq!(aim.slot, 0);
@@ -413,7 +485,7 @@ mod tests {
         assert_eq!(aim.slot, 2);
         aim.motion(-3000, 0);
         assert_eq!(aim.slot, 7);
-        aim.motion(100, 0);
+        aim.motion(22, 0);
         assert_eq!(aim.slot, 0);
     }
 }

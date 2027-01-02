@@ -28,6 +28,23 @@ test("elapsed time determines progress across refresh rates",()=>{
   assert.equal(followAngle(70,330,500),330)
 })
 
+test("a half turn tracks the hand through either side and settles at the bottom",()=>{
+  for(const hz of [60,120,144,240]){
+    for(const direction of [1,-1]){
+      const frames=hz/2
+      let arrow=0
+      for(let i=1;i<=frames;i++){
+        const target=(360+direction*180*i/frames)%360
+        const next=followAngle(arrow,target,1000/hz)
+        assert.ok(direction*gap(arrow,next)>0)
+        assert.ok(Math.abs(gap(next,target))<6)
+        arrow=next
+      }
+      assert.ok(Math.abs(gap(followAngle(arrow,180,50),180))<.4)
+    }
+  }
+})
+
 test("first aim is immediate, turns retarget without a queue, neutral stops the animation",()=>{
   let seq=0,visible
   const callbacks=new Map(),element={style:{},setAttribute:(_,v)=>{visible=v}}

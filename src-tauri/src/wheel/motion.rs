@@ -351,7 +351,7 @@ mod tests {
                 0 => assert_eq!(game_aim.slot, 0),
                 1 => assert_eq!(game_aim.pointer(), (3, 90.0)),
                 3 => assert_eq!(game_aim.pointer(), (3, 114.4)),
-                4 => assert_eq!(game_aim.pointer(), (4, 116.8)),
+                4 => assert_eq!(game_aim.pointer(), (4, 116.6)),
                 _ => {}
             }
         }
