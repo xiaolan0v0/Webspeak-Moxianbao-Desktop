@@ -8,9 +8,14 @@ pub struct Active(Mutex<HashMap<u32, Shortcut>>);
 pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
     tauri_plugin_global_shortcut::Builder::new()
         .with_handler(|app: &tauri::AppHandle, key, event| {
-            if event.state == ShortcutState::Pressed {
-                #[cfg(windows)]
-                pressed(app, *key);
+            #[cfg(windows)]
+            match event.state {
+                ShortcutState::Pressed => pressed(app, *key),
+                ShortcutState::Released => {
+                    let at = std::time::Instant::now();
+                    let id = key.id();
+                    let _ = app.run_on_main_thread(move || super::wheel::shortcut_up(id, at));
+                }
             }
         })
         .build()

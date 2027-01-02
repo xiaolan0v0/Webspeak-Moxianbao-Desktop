@@ -49,9 +49,22 @@ impl Trigger {
         })
     }
 
-    pub fn held(self, key_down: bool, mods: u32) -> bool {
-        key_down && mods & self.mods == self.mods
+    // Only sample keys in the binding. A partially readable chord can still
+    // prove that a particular key transitioned from down to up.
+    pub fn pressed(self, down: impl Fn(u16) -> bool) -> u32 {
+        let mut bits = if down(self.key) { Self::MAIN } else { 0 };
+        for (modifier, generic, left, right) in [
+            (MOD_ALT, VK_MENU, VK_LMENU, VK_RMENU),
+            (MOD_CONTROL, VK_CONTROL, VK_LCONTROL, VK_RCONTROL),
+            (MOD_SHIFT, VK_SHIFT, VK_LSHIFT, VK_RSHIFT),
+        ] {
+            if self.mods & modifier != 0 && (down(generic) || down(left) || down(right)) {
+                bits |= modifier;
+            }
+        }
+        bits
     }
+    pub const MAIN: u32 = 1 << 4;
     pub fn released_by(self, vk: u16) -> bool {
         let modifier = match vk {
             VK_MENU | VK_LMENU | VK_RMENU => MOD_ALT,
@@ -63,32 +76,39 @@ impl Trigger {
     }
 }
 
-// WM_HOTKEY is positive evidence of a press. A background process can see
-// zero from GetAsyncKeyState throughout a real hold. In that case only the
-// matching device key-up may finish the gesture. A reliable async reading
-// can still cover devices that do not produce a Raw Input release.
+// Track async and message-queue observations independently. A source that
+// never saw a key down must not turn an unreadable zero into a release.
 #[derive(Default)]
 pub struct Hold {
     pub released: bool,
-    seen_down: bool,
+    seen: u32,
     missing_since: Option<Duration>,
 }
 
 impl Hold {
-    pub fn sample(&mut self, raw: bool, held: bool, elapsed: Duration) -> bool {
+    #[cfg(test)]
+    pub fn observed(&self) -> u32 {
+        self.seen
+    }
+
+    pub fn start(seen: u32) -> Self {
+        Self {
+            seen,
+            ..Self::default()
+        }
+    }
+
+    pub fn sample(&mut self, events: bool, pressed: u32, elapsed: Duration) -> bool {
         if self.released {
             return false;
         }
-        if held {
-            self.seen_down = true;
+        self.seen |= pressed;
+        if self.seen & !pressed == 0 && (self.seen != 0 || events) {
             self.missing_since = None;
             return true;
         }
-        if raw && !self.seen_down {
-            return true;
-        }
         let since = self.missing_since.get_or_insert(elapsed);
-        elapsed.saturating_sub(*since) < Duration::from_millis(if raw { 55 } else { 24 })
+        elapsed.saturating_sub(*since) < Duration::from_millis(if events { 55 } else { 24 })
     }
     pub fn waiting_for_up(&self) -> bool {
         self.missing_since.is_some()
@@ -187,13 +207,19 @@ mod tests {
     fn releasing_any_part_of_a_chord_finishes_it() {
         let key = Trigger::new("Alt+Digit1".parse().unwrap()).unwrap();
         assert_eq!(key.key, VK_1);
-        assert!(key.held(true, MOD_ALT));
-        assert!(!key.held(true, 0));
-        assert!(!key.held(false, MOD_ALT));
+        assert_eq!(
+            key.pressed(|vk| matches!(vk, VK_1 | VK_LMENU)),
+            Trigger::MAIN | MOD_ALT
+        );
+        assert_eq!(key.pressed(|vk| vk == VK_1), Trigger::MAIN);
+        assert_eq!(key.pressed(|vk| vk == VK_RMENU), MOD_ALT);
         let num = Trigger::new("Ctrl+Shift+Numpad8".parse().unwrap()).unwrap();
         assert_eq!(num.key, VK_NUMPAD8);
-        assert!(!num.held(true, MOD_CONTROL));
-        assert!(num.held(true, MOD_CONTROL | MOD_SHIFT));
+        assert_eq!(num.pressed(|vk| vk == VK_LCONTROL), MOD_CONTROL);
+        assert_eq!(
+            num.pressed(|_| true),
+            Trigger::MAIN | MOD_CONTROL | MOD_SHIFT
+        );
         assert_eq!(
             Trigger::new("Ctrl+KeyZ".parse().unwrap()).unwrap().key,
             VK_Z
@@ -205,20 +231,34 @@ mod tests {
         let trigger = Trigger::new("Alt+Digit1".parse().unwrap()).unwrap();
         let mut hold = Hold::default();
         for ms in [0, 10, 90, 160, 500, 1400] {
-            assert!(hold.sample(true, false, Duration::from_millis(ms)));
+            assert!(hold.sample(true, 0, Duration::from_millis(ms)));
         }
         assert!(!trigger.released_by(VK_2));
         assert!(!trigger.released_by(VK_CONTROL));
         assert!(trigger.released_by(VK_LMENU));
         assert!(trigger.released_by(VK_RMENU));
         hold.released = trigger.released_by(VK_1);
-        assert!(!hold.sample(true, true, Duration::from_millis(1401)));
+        assert!(!hold.sample(true, Trigger::MAIN, Duration::from_millis(1401)));
+    }
+
+    #[test]
+    fn release_with_partial_or_queued_state_and_no_key_up_event() {
+        for mask in [MOD_ALT, Trigger::MAIN, MOD_ALT << 8, Trigger::MAIN << 8] {
+            let mut hold = Hold::start(mask);
+            assert!(hold.sample(true, mask, DELAY));
+            assert!(hold.sample(true, 0, Duration::from_millis(150)));
+            assert!(!hold.sample(true, 0, Duration::from_millis(210)));
+        }
+        let mut hold = Hold::start(Trigger::MAIN | MOD_ALT);
+        assert!(hold.sample(true, MOD_ALT, Duration::ZERO));
+        assert!(!hold.sample(true, MOD_ALT, DELAY));
     }
 
     #[test]
     fn transient_gaps_do_not_commit_a_selection() {
         let mut hold = Hold::default();
-        let mut sample = |ms, down| hold.sample(true, down, Duration::from_millis(ms));
+        let mut sample =
+            |ms, down: bool| hold.sample(true, u32::from(down), Duration::from_millis(ms));
         assert!(sample(20, true));
         assert!(sample(100, false));
         assert!(sample(133, false));
@@ -226,8 +266,8 @@ mod tests {
         assert!(sample(240, false));
         assert!(!sample(300, false));
         let mut fallback = Hold::default();
-        assert!(fallback.sample(false, false, Duration::ZERO));
-        assert!(!fallback.sample(false, false, Duration::from_millis(30)));
+        assert!(fallback.sample(false, 0, Duration::ZERO));
+        assert!(!fallback.sample(false, 0, Duration::from_millis(30)));
     }
 
     #[test]

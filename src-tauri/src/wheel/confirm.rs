@@ -49,6 +49,10 @@ pub(super) fn button(message: u32) {
 }
 
 unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    #[cfg(test)]
+    if super::hold_test::scripted() {
+        return CallNextHookEx(null_mut(), code, wp, lp);
+    }
     if code == HC_ACTION as i32 && lp != 0 {
         key(wp as u32, (*(lp as *const KBDLLHOOKSTRUCT)).vkCode as u16);
     }
@@ -56,6 +60,10 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 }
 
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    #[cfg(test)]
+    if super::hold_test::scripted() {
+        return CallNextHookEx(null_mut(), code, wp, lp);
+    }
     if code == HC_ACTION as i32 {
         button(wp as u32);
     }

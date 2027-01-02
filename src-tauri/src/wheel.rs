@@ -52,6 +52,25 @@ fn down(key: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
 }
 
+fn queued(key: u16) -> bool {
+    #[cfg(test)]
+    if let Some(pressed) = hold_test::queue_state(key) {
+        return pressed;
+    }
+    unsafe { GetKeyState(i32::from(key)) < 0 }
+}
+
+fn binding_state(trigger: Trigger) -> u32 {
+    trigger.pressed(down) | (trigger.pressed(queued) << 8)
+}
+
+#[derive(Clone, Copy)]
+pub struct Press {
+    trigger: Trigger,
+    at: Instant,
+    initial: u32,
+}
+
 fn digits(registered: u32) -> u32 {
     let mut mask = registered & DIGITS;
     let mut pressed = 0;
@@ -104,6 +123,7 @@ struct Active {
     registered: u32,
     selection: SelectionKeys,
     start: Instant,
+    last_hotkey: Instant,
     visible: bool,
     trigger: Option<Trigger>,
     aim: Aim,
@@ -124,17 +144,60 @@ fn emit(state: &Active, code: i32) {
 
 // Called on the native UI thread, which also owns ACTIVE and the wheel HWND.
 pub fn begin_hold(app: &AppHandle, key: Shortcut) -> tauri::Result<()> {
+    let at = Instant::now();
     // Repeated WM_HOTKEY notifications must not interrupt the pending
     // threshold or hide, move and re-create the wheel under the pointer.
     if ACTIVE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|st| st.trigger.is_some_and(|t| t.id == key.id()) && !st.hold.released)
+        let mut active = slot.borrow_mut();
+        let Some(st) = active
+            .as_mut()
+            .filter(|st| st.trigger.is_some_and(|t| t.id == key.id()))
+        else {
+            return false;
+        };
+        st.last_hotkey = at;
+        true
     }) {
         return Ok(());
     }
     let session = NATIVE | NEXT.fetch_add(1, Ordering::Relaxed);
-    super::desktop::show_wheel(app, session, Some(key))
+    let Some(trigger) = Trigger::new(key) else {
+        return Ok(());
+    };
+    // Sample on receipt of WM_HOTKEY, before positioning the WebView.
+    let press = Press {
+        trigger,
+        at,
+        initial: binding_state(trigger),
+    };
+    #[cfg(test)]
+    if !hold_test::scripted() {
+        eprintln!("hotkey down state {:#x}", press.initial);
+    }
+    super::desktop::show_wheel(app, session, Some(press))
+}
+
+// global-hotkey 0.8 polls the main key on its own worker. An immediate
+// Released can mean the worker couldn't read the keyboard at all. Reject
+// those, stale callbacks and releases that contradict a held primary key.
+pub(crate) fn shortcut_up(id: u32, at: Instant) {
+    ACTIVE.with(|slot| {
+        let mut active = slot.borrow_mut();
+        let Some(st) = active.as_mut() else { return };
+        #[cfg(test)]
+        if !hold_test::scripted() {
+            eprintln!(
+                "plugin release at {:?} matching={}",
+                at.saturating_duration_since(st.last_hotkey),
+                st.trigger.is_some_and(|t| t.id == id)
+            );
+        }
+        if st.trigger.is_some_and(|t| t.id == id && !down(t.key))
+            && at.saturating_duration_since(st.last_hotkey) >= gesture::DELAY
+        {
+            st.hold.released = true;
+        }
+    })
 }
 
 // Save and restore Tao's original registration for each device. The keyboard
@@ -168,6 +231,8 @@ unsafe fn temporary_input(hwnd: HWND, usage: u16) -> Option<RAWINPUTDEVICE> {
 
 unsafe fn detach(hwnd: HWND) -> Option<Active> {
     let mut state = ACTIVE.with(|slot| slot.take())?;
+    #[cfg(test)]
+    hold_test::observation(&state);
     KillTimer(hwnd, ID);
     drop(state.watch.take());
     for i in 0..KEYS.len() {
@@ -235,6 +300,10 @@ fn highlight(state: &mut Active) {
 }
 
 fn cursor() -> Option<POINT> {
+    #[cfg(test)]
+    if hold_test::scripted() {
+        return None;
+    }
     let mut point = POINT::default();
     (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
 }
@@ -289,7 +358,7 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
         }
         let held = st.hold.sample(
             st.keyboard.is_some() || st.watch.as_ref().is_some_and(confirm::Watch::has_keyboard),
-            trigger.held(down(trigger.key), mods),
+            binding_state(trigger),
             elapsed,
         );
         let cancel = down(VK_ESCAPE) || down(VK_RBUTTON) || down(VK_TAB) || (mods & MOD_WIN != 0);
@@ -335,7 +404,8 @@ unsafe fn show(hwnd: HWND) {
         }
         st.selection.held = digits(st.registered);
         st.visible = true;
-        st.start = Instant::now();
+        #[cfg(test)]
+        hold_test::observation(st);
         Some((
             st.app.clone(),
             (
@@ -432,6 +502,10 @@ unsafe extern "system" fn messages(
             return 0;
         }
         WM_INPUT => {
+            #[cfg(test)]
+            if hold_test::scripted() {
+                return DefSubclassProc(hwnd, msg, wp, lp);
+            }
             let mut raw = RAWINPUT::default();
             let mut len = size_of::<RAWINPUT>() as u32;
             let n = GetRawInputData(
@@ -501,16 +575,14 @@ pub fn dismiss(w: &WebviewWindow, session: Option<u32>) -> tauri::Result<()> {
     })
 }
 
-pub fn attach(w: &WebviewWindow, session: u32, shortcut: Option<Shortcut>) -> tauri::Result<()> {
+pub fn attach(w: &WebviewWindow, session: u32, press: Option<Press>) -> tauri::Result<()> {
     let handle = w.hwnd()?.0 as usize;
     let app = w.app_handle().clone();
     w.run_on_main_thread(move || unsafe {
         let hwnd = handle as HWND;
         stop(hwnd, true);
-        let trigger = shortcut.and_then(Trigger::new);
-        if shortcut.is_some() && trigger.is_none() {
-            return;
-        }
+        let trigger = press.map(|p| p.trigger);
+        let start = press.map_or_else(Instant::now, |p| p.at);
         if SetWindowSubclass(hwnd, Some(messages), ID, 0) == 0 {
             let _ = app.emit_to("main", "wheel-control", (session, 9));
             return;
@@ -523,10 +595,11 @@ pub fn attach(w: &WebviewWindow, session: u32, shortcut: Option<Shortcut>) -> ta
             keyboard: trigger.and_then(|_| temporary_input(hwnd, KEYBOARD)),
             watch: trigger.map(confirm::Watch::start),
             left_down: false,
-            hold: Hold::default(),
+            hold: Hold::start(press.map_or(0, |p| p.initial)),
             registered: 0,
             selection: SelectionKeys::default(),
-            start: Instant::now(),
+            start,
+            last_hotkey: start,
             visible: false,
             trigger,
             aim: Aim::default(),

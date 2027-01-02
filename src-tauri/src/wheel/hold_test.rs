@@ -9,10 +9,41 @@ use std::{cell::Cell, thread::sleep};
 
 thread_local! {
     static INPUT: Cell<Option<&'static [u16]>> = const { Cell::new(None) };
+    static QUEUE: Cell<&'static [u16]> = const { Cell::new(&[]) };
+}
+
+pub(super) fn queue_state(key: u16) -> Option<bool> {
+    INPUT.with(|input| {
+        input
+            .get()
+            .map(|_| QUEUE.with(|keys| keys.get().contains(&key)))
+    })
+}
+
+fn queued_input(app: &AppHandle, keys: &'static [u16]) {
+    app.run_on_main_thread(move || QUEUE.with(|q| q.set(keys)))
+        .unwrap();
 }
 
 pub(super) fn key_state(key: u16) -> Option<bool> {
     INPUT.with(|input| input.get().map(|keys| keys.contains(&key)))
+}
+
+pub(super) fn scripted() -> bool {
+    INPUT.with(|input| input.get().is_some())
+}
+
+pub(super) fn observation(st: &Active) {
+    if !scripted() {
+        eprintln!(
+            "hold visible={} elapsed={:?} seen={:#x} released={} selection={}",
+            st.visible,
+            st.start.elapsed(),
+            st.hold.observed(),
+            st.hold.released,
+            st.aim.slot
+        );
+    }
 }
 
 const BINDING: &str = "Alt+Digit1";
@@ -24,6 +55,7 @@ library=Array.from({length:11},(_,i)=>({key:"server:"+i,name:"测试音效 "+(i+
 window.actions=[]
 sounds={postMessage:m=>{if(m.type==="play"||m.type==="stop")window.actions.push(m)}}
 status="connected";lastRoster=Date.now();catalog=true
+setInterval(()=>{lastRoster=Date.now()},2000)
 cacheWheel()
 "#;
 
@@ -335,10 +367,170 @@ fn probe(app: &AppHandle) {
     check_hooks(app, false);
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     eprintln!("in-window click fallback confirmed the same slot with no focus change");
+
+    // No WM_INPUT, keyboard hook or async key state. Exercise the full
+    // release path using only the hotkey receiver's message queue.
+    for (i, remaining) in [&[VK_LMENU][..], &[VK_1][..]].into_iter().enumerate() {
+        queued_input(app, &[VK_LMENU, VK_1]);
+        background_selection(app, &wheel);
+        queued_input(app, remaining);
+        wait_for_state(&wheel, "document.body.hidden");
+        wait_for_state(
+            &main,
+            &format!(
+                "actions.length==={} && actions.at(-1).key==='server:2'",
+                6 + i
+            ),
+        );
+        assert!(!wheel.is_visible().unwrap());
+        check_hooks(app, false);
+    }
+    queued_input(app, &[]);
+    eprintln!("message queue alone: releasing 1 or left Alt each played exactly once");
+
+    // Some desktops expose only the modifier in the receiver's queue.
+    // The shortcut worker can report Released within a few milliseconds.
+    queued_input(app, &[VK_LMENU]);
+    background_selection(app, &wheel);
+    app.run_on_main_thread(|| {
+        let (id, early) = ACTIVE.with(|s| {
+            let active = s.borrow();
+            let state = active.as_ref().unwrap();
+            (
+                state.trigger.unwrap().id,
+                state.last_hotkey + Duration::from_millis(4),
+            )
+        });
+        shortcut_up(id, early);
+    })
+    .unwrap();
+    sleep(Duration::from_millis(85));
+    assert!(wheel.is_visible().unwrap());
+    queued_input(app, &[]);
+    wait_for_state(
+        &main,
+        "actions.length===8 && actions.at(-1).key==='server:2'",
+    );
+    assert!(!wheel.is_visible().unwrap());
+    eprintln!("Alt-only queue state ignored a 4ms release and confirmed once on Alt up");
+
+    background_selection(app, &wheel);
+    app.run_on_main_thread(|| shortcut_up(0, Instant::now()))
+        .unwrap();
+    sleep(Duration::from_millis(25));
+    assert!(wheel.is_visible().unwrap());
+    app.run_on_main_thread(|| {
+        shortcut_up(
+            Trigger::new(BINDING.parse().unwrap()).unwrap().id,
+            Instant::now(),
+        )
+    })
+    .unwrap();
+    wait_for_state(
+        &main,
+        "actions.length===9 && actions.at(-1).key==='server:2'",
+    );
+    assert!(!wheel.is_visible().unwrap());
+    eprintln!("matching late release from shortcut plugin ended an unreadable hold");
+
+    background_selection(app, &wheel);
+    app.run_on_main_thread(|| ACTIVE.with(|s| emit(s.borrow().as_ref().unwrap(), 13)))
+        .unwrap();
+    wait_for_state(
+        &wheel,
+        "document.getElementById('page').textContent==='2 / 2'",
+    );
+    app.run_on_main_thread(|| confirm::key(WM_KEYUP, VK_1))
+        .unwrap();
+    wait_for_state(
+        &main,
+        "actions.length===10 && actions.at(-1).key==='server:10'",
+    );
+    assert!(!wheel.is_visible().unwrap());
+    eprintln!("wheel page change retained direction and released on the new page");
 }
 
 #[test]
 #[ignore = "Requires an interactive Windows desktop and WebView2"]
 fn wheel_hold_timing() {
     run(probe, Some(FIXTURE));
+}
+
+// Exercise the installed Windows shortcut and release handlers end to end.
+// No fake key state, direct key-up calls or synthetic WM_HOTKEY messages.
+// Aim is deterministic; playback still goes to the isolated mock soundboard.
+#[test]
+#[ignore = "Requires two real Alt+1 holds with another program in front"]
+fn wheel_os_release() {
+    run(
+        |app| {
+            wait_for(
+                app,
+                MAIN,
+                "!document.getElementById('keyHint').hidden && !!window.actions",
+            );
+            let main = app.get_webview_window(MAIN).unwrap();
+            let wheel = app.get_webview_window("wheel").unwrap();
+            wait_for(
+                app,
+                "wheel",
+                "document.querySelectorAll('.slot').length===8",
+            );
+            assert!(!main.is_visible().unwrap());
+            eprintln!("READY: keyboard via Windows, mock sounds");
+            for count in 1..=2 {
+                let start = Instant::now();
+                while !wheel.is_visible().unwrap() {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(45),
+                        "waiting for Alt+1"
+                    );
+                    sleep(Duration::from_millis(5));
+                }
+                let foreground = unsafe { GetForegroundWindow() };
+                assert_ne!(foreground, main.hwnd().unwrap().0);
+                assert_ne!(foreground, wheel.hwnd().unwrap().0);
+                move_by(app, 60, 0);
+                wait_for_state(
+                    &wheel,
+                    "document.querySelector('.slot.active kbd')?.textContent==='3'",
+                );
+                eprintln!("AIMED {count}");
+                let aimed = Instant::now();
+                while wheel.is_visible().unwrap() && aimed.elapsed() < Duration::from_secs(3) {
+                    sleep(Duration::from_millis(10));
+                }
+                if wheel.is_visible().unwrap() {
+                    app.run_on_main_thread(|| {
+                        ACTIVE.with(|s| {
+                            if let Some(st) = s.borrow().as_ref() {
+                                observation(st)
+                            }
+                        })
+                    })
+                    .unwrap();
+                }
+                sleep(Duration::from_millis(80));
+                eprintln!(
+                    "visible={} mock actions={}",
+                    wheel.is_visible().unwrap(),
+                    read(&main, "actions")
+                );
+                assert_eq!(
+                    read(
+                        &main,
+                        &format!("actions.length==={count} && actions.at(-1).key==='server:2'")
+                    ),
+                    "true"
+                );
+                wait_for_state(&wheel, "document.body.hidden");
+                assert!(!wheel.is_visible().unwrap());
+                assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+                eprintln!("CONFIRMED {count}");
+            }
+            sleep(Duration::from_millis(100));
+            assert_eq!(read(&main, "actions.length"), "2");
+        },
+        Some(FIXTURE),
+    );
 }

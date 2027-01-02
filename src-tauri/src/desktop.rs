@@ -60,11 +60,12 @@ pub fn prepare_wheel(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn show_wheel(
-    app: &AppHandle,
-    session: u32,
-    trigger: Option<tauri_plugin_global_shortcut::Shortcut>,
-) -> tauri::Result<()> {
+use super::wheel::Press;
+#[cfg(not(windows))]
+type Press = ();
+
+#[cfg(windows)]
+pub fn show_wheel(app: &AppHandle, session: u32, trigger: Option<Press>) -> tauri::Result<()> {
     update(
         app,
         "wheel",
@@ -81,12 +82,7 @@ pub fn show_wheel(
     )
 }
 
-fn update(
-    app: &AppHandle,
-    kind: &str,
-    opts: Layout,
-    trigger: Option<tauri_plugin_global_shortcut::Shortcut>,
-) -> tauri::Result<()> {
+fn update(app: &AppHandle, kind: &str, opts: Layout, trigger: Option<Press>) -> tauri::Result<()> {
     let prior = app.get_webview_window(kind);
     let wheel = kind == "wheel";
     let voice = kind == "voice";
