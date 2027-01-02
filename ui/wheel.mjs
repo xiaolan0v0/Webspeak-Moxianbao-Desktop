@@ -1,6 +1,6 @@
 const bus=new BroadcastChannel("mxb.desktop.v1")
 const $=id=>document.getElementById(id)
-let current=null,expiry,cached,aimSession,aimSlot=0
+let current=null,expiry,cached,aimSession,aimSlot=0,aimAngle=0
 const slots=[]
 function input(code,confirm=false){
   if(current&&(!current.pending||code===9))bus.postMessage({kind:"wheel-input",session:current.session,page:current.page,code,confirm})
@@ -28,15 +28,16 @@ function create(index){
   return {el,path,key,label}
 }
 function highlight(index){
+  const aimed=!!slots[index]
   slots.forEach(({el,path},i)=>{
-    const active=index===i&&!el.disabled
+    const active=index===i
     path.classList.toggle("active",active);el.classList.toggle("active",active)
   })
-  const showPointer=current?.hold&&!!current.slots[index]
+  const showPointer=current?.hold&&aimed
   $("pointer").setAttribute("visibility",showPointer?"visible":"hidden")
-  if(showPointer)$("pointer").setAttribute("transform","rotate("+index*45+" 240 240)")
-  const name=current?.empty||current?.slots[index]?.name||""
-  $("name").textContent=name
+  if(showPointer)$("pointer").setAttribute("transform","rotate("+aimAngle+" 240 240)")
+  const name=current?.empty||current?.slots[index]?.name||(aimed?"空位":"")
+  if($("name").textContent!==name)$("name").textContent=name
   $("name").hidden=!name
 }
 for(let i=0;i<8;i++)slots.push(create(i))
@@ -89,8 +90,8 @@ const {listen}=window.__TAURI__.event
 await listen("wheel-show",({payload:[session,buttons,raw,trigger]})=>{
   if(cached&&current?.session!==session)paint({...cached,session,buttons,raw,hold:trigger!=null,pending:true})
 })
-await listen("wheel-aim",({payload:[session,slot]})=>{
-  aimSession=session;aimSlot=slot
+await listen("wheel-aim",({payload:[session,slot,angle]})=>{
+  aimSession=session;aimSlot=slot;aimAngle=angle
   if(current?.hold&&current.session===session)highlight(slot-1)
 })
 await listen("wheel-closed",({payload})=>{if(current?.session===payload)paint(null)})

@@ -1,4 +1,4 @@
-//! Selection shortcuts and mouse input belong to the visible wheel only.
+//! Track motion during a hold. Only the visible wheel accepts selection controls.
 mod confirm;
 mod gesture;
 #[cfg(test)]
@@ -190,8 +190,7 @@ struct Active {
     phase: Phase,
     trigger: Option<Trigger>,
     aim: Aim,
-    sent: u8,
-    cursor: Option<POINT>,
+    sent: (u8, u16),
     relative: bool,
 }
 thread_local! {static ACTIVE:RefCell<Option<Active>>=const{RefCell::new(None)};}
@@ -393,6 +392,7 @@ fn modifiers() -> u32 {
 // virtual pointer. Both paths use the same native, non-activating window.
 fn select(state: &mut Active, code: i32) {
     if state.trigger.is_some() && (1..=8).contains(&code) {
+        confirm::take_motion(false);
         state.aim.select(code as u8);
         highlight(state);
     } else {
@@ -401,11 +401,12 @@ fn select(state: &mut Active, code: i32) {
 }
 
 fn highlight(state: &mut Active) {
-    if state.sent != state.aim.slot {
-        state.sent = state.aim.slot;
+    let pointer = state.aim.pointer();
+    if state.sent != pointer {
+        state.sent = pointer;
         let _ = state
             .app
-            .emit_to("wheel", "wheel-aim", (state.session, state.sent));
+            .emit_to("wheel", "wheel-aim", (state.session, pointer.0, pointer.1));
     }
 }
 
@@ -416,6 +417,25 @@ fn cursor() -> Option<POINT> {
     }
     let mut point = POINT::default();
     (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
+}
+
+// Relative packets are independent of the game's clipped or re-centred
+// desktop cursor. Keep the initial flick even before the hold delay expires.
+fn raw_motion(st: &mut Active, mouse: &RAWMOUSE) {
+    if st.trigger.is_none()
+        || st.phase == Phase::AwaitRelease
+        || st.hold.released
+        || confirm::pending().is_some()
+        || mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0
+        || (mouse.lLastX == 0 && mouse.lLastY == 0)
+    {
+        return;
+    }
+    if !st.relative {
+        st.relative = true;
+        confirm::stop_tracking();
+    }
+    st.aim.motion(mouse.lLastX, mouse.lLastY);
 }
 
 fn valid_focus(state: &mut Active, hwnd: HWND, fg: HWND) -> bool {
@@ -478,13 +498,10 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
             clicked |= left && !st.left_down;
             st.left_down = left;
         }
-        // Absolute pointing devices and environments without Raw Input can
-        // still use deltas from their starting desktop cursor position.
-        if visible && !st.relative && !st.hold.released && !clicked {
-            if let Some(p) = cursor() {
-                if let Some(old) = st.cursor.replace(p) {
-                    st.aim.motion(p.x - old.x, p.y - old.y);
-                }
+        if visible && !st.relative {
+            let (dx, dy) = confirm::take_motion(!st.hold.released && !clicked);
+            if dx != 0 || dy != 0 {
+                st.aim.motion(dx, dy);
             }
         }
         let held = st.hold.sample(
@@ -519,12 +536,13 @@ unsafe fn show(hwnd: HWND) {
         let mut active = slot.borrow_mut();
         let st = active.as_mut()?;
         SCROLL.with(|slot| slot.set(Scroll::default()));
-        st.mouse = temporary_input(hwnd, MOUSE);
+        if st.mouse.is_none() {
+            st.mouse = temporary_input(hwnd, MOUSE);
+        }
         if let Some(watch) = st.watch.as_mut() {
             st.left_down = down(VK_LBUTTON);
-            watch.watch_buttons();
+            watch.watch_buttons(!st.relative);
         }
-        st.cursor = cursor();
         let mods = st.trigger.map_or(0, |t| t.mods);
         for (i, &key) in KEYS.iter().enumerate() {
             // Never compete with the opener (especially the 1 in Alt+1).
@@ -537,6 +555,7 @@ unsafe fn show(hwnd: HWND) {
         }
         st.selection.held = digits(st.registered);
         st.phase = Phase::Visible;
+        highlight(st);
         #[cfg(test)]
         hold_test::observation(st);
         Some((
@@ -669,23 +688,19 @@ unsafe extern "system" fn messages(
                 } else {
                     ACTIVE.with(|s| {
                         let mut active = s.borrow_mut();
-                        let Some(st) = active.as_mut().filter(|st| {
-                            st.phase == Phase::Visible
-                                && !st.hold.released
-                                && confirm::pending().is_none()
-                        }) else {
+                        let Some(st) = active.as_mut() else {
                             return;
                         };
+                        raw_motion(st, &mouse);
+                        if st.phase != Phase::Visible
+                            || st.hold.released
+                            || confirm::pending().is_some()
+                        {
+                            return;
+                        }
                         if st.trigger.is_some() && flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
                             confirm::confirm();
                             return;
-                        }
-                        if st.trigger.is_some()
-                            && mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0
-                            && (mouse.lLastX != 0 || mouse.lLastY != 0)
-                        {
-                            st.relative = true;
-                            st.aim.motion(mouse.lLastX, mouse.lLastY);
                         }
                         if flags & RI_MOUSE_WHEEL != 0 {
                             scroll(ScrollSource::Raw, button.usButtonData as i16);
@@ -734,7 +749,7 @@ pub fn attach(w: &WebviewWindow, session: u32, press: Option<Press>) -> tauri::R
             app,
             session,
             foreground: GetForegroundWindow(),
-            mouse: None,
+            mouse: trigger.and_then(|_| temporary_input(hwnd, MOUSE)),
             keyboard: trigger.and_then(|_| temporary_input(hwnd, KEYBOARD)),
             watch: trigger.map(confirm::Watch::start),
             left_down: false,
@@ -746,8 +761,7 @@ pub fn attach(w: &WebviewWindow, session: u32, press: Option<Press>) -> tauri::R
             phase: Phase::Pending,
             trigger,
             aim: Aim::default(),
-            sent: 0,
-            cursor: None,
+            sent: (0, 0),
             relative: false,
         };
         ACTIVE.with(|slot| slot.replace(Some(state)));

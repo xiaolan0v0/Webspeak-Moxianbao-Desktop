@@ -134,8 +134,14 @@ fn move_by(app: &AppHandle, dx: i32, dy: i32) {
     app.run_on_main_thread(move || {
         ACTIVE.with(|slot| {
             if let Some(st) = slot.borrow_mut().as_mut() {
-                st.relative = true;
-                st.aim.motion(dx, dy);
+                raw_motion(
+                    st,
+                    &RAWMOUSE {
+                        lLastX: dx,
+                        lLastY: dy,
+                        ..Default::default()
+                    },
+                );
             }
         })
     })
@@ -234,7 +240,39 @@ fn probe(app: &AppHandle) {
     assert_eq!(read(&main, "actions.length"), "0");
     eprintln!("short tap stayed hidden");
 
-    open(app, &wheel);
+    // Only move during the hold delay. The first visible frame must keep
+    // the direction even if the game never exposes a desktop cursor.
+    let start = press(app);
+    loop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            ACTIVE.with(|s| {
+                let mut active = s.borrow_mut();
+                let ready = active.as_mut().is_some_and(|st| {
+                    if st.phase != Phase::Pending {
+                        return false;
+                    }
+                    raw_motion(
+                        st,
+                        &RAWMOUSE {
+                            lLastX: 60,
+                            ..Default::default()
+                        },
+                    );
+                    true
+                });
+                tx.send(ready).unwrap();
+            })
+        })
+        .unwrap();
+        if rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            break;
+        }
+        assert!(start.elapsed() < gesture::DELAY, "missed pending state");
+        sleep(Duration::from_millis(2));
+    }
+    wait_for_state(&wheel, "!document.body.hidden && document.querySelector('.slot.active kbd')?.textContent==='3' && document.getElementById('pointer').getAttribute('transform')==='rotate(90 240 240)'");
+    eprintln!("cursorless flick during hold delay selected slot 3");
     let session = NEXT.load(Ordering::Relaxed);
     for _ in 0..8 {
         notify_hotkey();
@@ -248,10 +286,10 @@ fn probe(app: &AppHandle) {
     assert!(wheel.is_visible().unwrap());
     assert_eq!(read(&wheel, "hideCount"), "0");
     eprintln!("repeated WM_HOTKEY kept the same session with no hidden frames");
-    move_by(app, 60, 0);
+    move_by(app, 0, 10);
     wait_for_state(
         &wheel,
-        "document.querySelector('.slot.active kbd')?.textContent==='3'",
+        "document.querySelector('.slot.active kbd')?.textContent==='3' && document.getElementById('pointer').getAttribute('transform')==='rotate(99 240 240)'",
     );
     assert_eq!(read(&main, "actions.length"), "0");
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
@@ -571,7 +609,14 @@ fn page_and_cancel_cases(app: &AppHandle, main: &WebviewWindow, wheel: &WebviewW
         .unwrap();
     expect_page(4);
     move_by(app, -60, 80);
-    wait_for_state(wheel, "!document.querySelector('.slot.active')");
+    wait_for_state(
+        wheel,
+        r#"!!document.querySelector('.slot.active:disabled:nth-child(5)')
+        && !!document.querySelector('#wedges path.empty.active:nth-child(5)')
+        && document.getElementById('pointer').getAttribute('visibility')==='visible'
+        && document.getElementById('name').textContent==='空位'
+        && Number(getComputedStyle(document.querySelector('.slot.active'), '::after').opacity) > .8"#,
+    );
     app.run_on_main_thread(|| key_up(VK_1)).unwrap();
     wait_for_state(wheel, "document.body.hidden");
     assert_eq!(read(main, "actions.length"), "11");

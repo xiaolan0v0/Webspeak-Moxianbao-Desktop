@@ -24,7 +24,7 @@ body.hold { background: rgb(0 0 0 / 0.004) }
   stroke: rgb(255 255 255 / 13%);
   stroke-width: .7;
   cursor: pointer;
-  transition: fill .075s ease;
+  transition: fill .09s ease, stroke .09s ease;
 }
 #wedges path.active { fill: rgb(255 255 255 / 22%) }
 #wedges path.empty { cursor: default }
@@ -33,6 +33,7 @@ body.hold, body.hold * { cursor: none }
 body.hold #wedges path, body.hold .slot, body.hold .pages button { pointer-events: none }
 body.hold .pages button { visibility: hidden }
 body.hold #wedges path.active { fill: rgb(255 255 255 / 28%) }
+body #wedges path.empty.active { fill: rgb(255 255 255 / 16%); stroke: rgb(255 255 255 / 38%) }
 button { color: inherit; border: none; padding: 0; font: inherit; text-shadow: inherit; cursor: pointer; background: transparent }
 button:disabled { cursor: default }
 #slots { pointer-events: none }
@@ -46,6 +47,18 @@ button:disabled { cursor: default }
   pointer-events: auto;
 }
 .slot:disabled { pointer-events: none }
+.slot:disabled :is(kbd, span) { display: none }
+.slot:disabled::after {
+  content: "";
+  width: calc(var(--unit) * 4);
+  height: max(1px, calc(var(--unit) * .4));
+  border-radius: 2px;
+  background: currentColor;
+  opacity: .32;
+  transform: scaleX(.55);
+  transition: opacity .09s ease, transform .12s ease-out;
+}
+.slot:disabled.active::after { opacity: .92; transform: scaleX(1) }
 .slot kbd {
   font: 600 calc(var(--unit) * 3.3)/calc(var(--unit) * 5.1) "Segoe UI", sans-serif;
   width: calc(var(--unit) * 5.1);
@@ -86,3 +99,6 @@ button:disabled { cursor: default }
 .pages button:hover { background: rgb(255 255 255 / 13%) }
 .pages button:disabled { visibility: hidden }
 .pages svg { width: calc(var(--unit) * 4.4); vertical-align: middle; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+@media (prefers-reduced-motion: reduce) {
+  #wedges path, .slot:disabled::after, .slot kbd { transition: none }
+}
