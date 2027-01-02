@@ -324,10 +324,10 @@ mod tests {
         let (mut desktop_aim, mut game_aim) = (Aim::default(), Aim::default());
         let mut pos = origin;
         for (i, (dx, dy)) in [
-            (3, 0),
+            (21, 0),
             (1, 0),
-            (50, 0),
-            (0, 1),
+            (130, 0),
+            (0, 10),
             (0, 1),
             (-2, 1),
             (0, -8),
@@ -347,6 +347,13 @@ mod tests {
             ]);
             game_aim.motion(x, y);
             assert_eq!(desktop_aim.pointer(), game_aim.pointer());
+            match i {
+                0 => assert_eq!(game_aim.slot, 0),
+                1 => assert_eq!(game_aim.pointer(), (3, 90.0)),
+                3 => assert_eq!(game_aim.pointer(), (3, 114.4)),
+                4 => assert_eq!(game_aim.pointer(), (4, 116.8)),
+                _ => {}
+            }
         }
     }
 

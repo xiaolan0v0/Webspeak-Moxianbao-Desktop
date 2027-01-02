@@ -141,10 +141,10 @@ pub struct Aim {
 }
 
 impl Aim {
-    // One response curve for raw input, a free cursor and game cursor history.
-    const ENGAGE: f64 = 4.0;
-    const NEUTRAL: f64 = 16.0 / 5.5;
-    const MAX_REACH: f64 = 12.0;
+    // Use the 0.2.18 desktop thresholds for every input path.
+    const ENGAGE: f64 = 22.0;
+    const NEUTRAL: f64 = 16.0;
+    const MAX_REACH: f64 = 100.0;
 
     // Apply boundary hysteresis only to selection. Clamping the arrow at a
     // seam would stall rotation briefly and then jump into the next wedge.
@@ -311,14 +311,14 @@ mod tests {
     #[test]
     fn directions_match_the_rendered_wheel_and_recenter() {
         for (i, (x, y)) in [
-            (0, -8),
-            (8, -8),
-            (8, 0),
-            (8, 8),
-            (0, 8),
-            (-8, 8),
-            (-8, 0),
-            (-8, -8),
+            (0, -45),
+            (45, -45),
+            (45, 0),
+            (45, 45),
+            (0, 45),
+            (-45, 45),
+            (-45, 0),
+            (-45, -45),
         ]
         .into_iter()
         .enumerate()
@@ -343,15 +343,15 @@ mod tests {
             (-1, 0),
             (-1, -1),
         ] {
-            for turn in [-2, -1, 1, 2] {
+            for turn in [-12, -6, -1, 1, 6, 12] {
                 let stroke = |reach, push| {
                     let mut aim = Aim::default();
                     aim.motion(x * reach, y * reach);
                     aim.motion(x * push - y * turn, y * push + x * turn);
                     aim.pointer()
                 };
-                let initial = stroke(4, 0);
-                for reach in [4, 6, 9, 12, 80, 5000] {
+                let initial = stroke(22, 0);
+                for reach in [22, 35, 60, 80, 100, 5000] {
                     assert_eq!(stroke(reach, 0), initial);
                     assert_eq!(stroke(reach, 100), initial);
                 }
@@ -362,33 +362,35 @@ mod tests {
     #[test]
     fn pointer_moves_within_the_wedge_and_tracks_digit_selection() {
         let mut aim = Aim::default();
-        aim.motion(-1, -6);
+        aim.motion(-10, -60);
         assert_eq!(aim.pointer(), (1, 350.5));
-        aim.motion(1, 6);
+        aim.motion(10, 60);
         assert_eq!(aim.pointer(), (0, 0.0));
         aim.motion(0, -60);
+        aim.motion(10, 0);
+        assert_eq!(aim.pointer(), (1, 24.4));
         aim.motion(1, 0);
-        assert_eq!(aim.pointer(), (1, 14.0));
-        aim.motion(1, -1);
-        assert_eq!(aim.pointer(), (1, 24.3));
-        aim.motion(1, 0);
-        assert_eq!(aim.pointer(), (2, 37.2));
+        assert_eq!(aim.pointer(), (2, 26.8));
         aim.select(7);
         aim.motion(2, 0);
         assert_eq!(aim.pointer(), (7, 270.0));
     }
 
     #[test]
-    fn short_strokes_select_reverse_and_cancel() {
+    fn desktop_018_thresholds_select_reverse_and_cancel() {
         let mut aim = Aim::default();
-        aim.motion(3, 0);
+        aim.motion(21, 0);
         assert_eq!(aim.slot, 0);
         aim.motion(1, 0);
         assert_eq!(aim.slot, 3);
+        aim.motion(-6, 0);
+        assert_eq!(aim.slot, 3);
+        aim.motion(-1, 0);
+        assert_eq!(aim.slot, 0);
         aim.motion(400, 0);
-        aim.motion(-16, 0);
+        aim.motion(-122, 0);
         assert_eq!(aim.slot, 7);
-        aim.motion(4, 0);
+        aim.motion(22, 0);
         assert_eq!(aim.slot, 0);
         aim.select(5);
         aim.motion(1, -1);
@@ -405,13 +407,13 @@ mod tests {
         assert_eq!(aim.slot, 5);
         aim.motion(2, -80);
         assert_eq!(aim.slot, 1);
-        aim.motion(1, 0);
+        aim.motion(10, 0);
         assert_eq!(aim.slot, 1);
         aim.motion(1, 0);
         assert_eq!(aim.slot, 2);
         aim.motion(-3000, 0);
         assert_eq!(aim.slot, 7);
-        aim.motion(12, 0);
+        aim.motion(100, 0);
         assert_eq!(aim.slot, 0);
     }
 }
