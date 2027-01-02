@@ -71,8 +71,12 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         return CallNextHookEx(null_mut(), code, wp, lp);
     }
     if code == HC_ACTION as i32 {
-        if wp as u32 == WM_MOUSEWHEEL && lp != 0 {
-            wheel_delta((*(lp as *const MSLLHOOKSTRUCT)).mouseData);
+        if matches!(wp as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && lp != 0 {
+            super::wheel_message(
+                super::ScrollSource::Hook,
+                wp as u32,
+                (*(lp as *const MSLLHOOKSTRUCT)).mouseData,
+            );
         } else {
             button(wp as u32);
         }
@@ -80,10 +84,9 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
+#[cfg(test)]
 pub(super) fn wheel_delta(data: u32) {
-    if pending().is_none() && !key_released() {
-        super::scroll(super::ScrollSource::Hook, (data >> 16) as i16);
-    }
+    super::wheel_message(super::ScrollSource::Hook, WM_MOUSEWHEEL, data);
 }
 
 pub(super) struct Watch {

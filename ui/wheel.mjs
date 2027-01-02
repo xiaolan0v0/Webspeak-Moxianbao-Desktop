@@ -73,7 +73,14 @@ window.addEventListener("mousedown",e=>{
   if(e.button===0)input(aimSession===current.session?aimSlot:0,true)
 })
 window.addEventListener("contextmenu",e=>{e.preventDefault();input(9)})
-window.addEventListener("wheel",e=>{e.preventDefault();if(e.deltaY&&!(current?.hold&&current.raw))input(e.deltaY<0?12:13)},{passive:false})
+// A registered native listener can be silent for a physical device. Always
+// forward real WebView scrolls; the shell pairs them with native ticks.
+window.addEventListener("wheel",e=>{
+  const delta=e.deltaY||e.deltaX
+  if(!current||!delta)return
+  e.preventDefault()
+  input(delta<0?12:13)
+},{passive:false,capture:true})
 bus.onmessage=({data})=>{
   if(data.kind==="wheel-cache")cached=data.state
   if(data.kind==="wheel"&&(data.state||current?.session===data.session))paint(data.state)

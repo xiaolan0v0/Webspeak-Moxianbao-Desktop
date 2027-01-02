@@ -98,8 +98,9 @@ layers.onmessage=({data})=>{
     lyricReady=true;clearTimeout(lyricTimer);lyricTimer=null;sendLyrics()
   }
   if(data?.ready==="wheel"){cacheWheel();renderWheel()}
-  if(data?.kind==="wheel-input"&&wheel&&data.session===wheel.session&&data.page===wheel.page){
+  if(data?.kind==="wheel-input"&&wheel&&data.session===wheel.session){
     if(data.code===12||data.code===13)turn(data.code===12?-1:1,"dom")
+    else if(data.page!==wheel.page)return
     else if(wheel.hold&&data.confirm)confirmWheel(data.session,data.code)
     else if(!wheel.hold||data.code===9)control(data.code)
   }
@@ -282,12 +283,11 @@ function openWheel(preview=false,returnToPanel=false,native=null){
 function turn(dir,source){
   if(!wheel||wheel.count<2)return
   const now=performance.now()
-  // A physical notch can arrive both through WM_INPUT and the WebView.
-  if(source!=="key"&&lastScroll&&lastScroll.dir===dir&&lastScroll.source!==source&&now-lastScroll.at<110){
-    lastScroll=null;return
-  }
+  // Use one source for a burst. Switching on every duplicate is unreliable
+  // when several notches arrive before the other window paints a frame.
+  if(source!=="key"&&lastScroll&&lastScroll.source!==source&&now-lastScroll.at<110)return
   // A page key and an immediate wheel movement are two distinct inputs.
-  lastScroll=source==="key"?null:{dir,source,at:now}
+  lastScroll=source==="key"?null:{source,at:now}
   Object.assign(wheel,pageOf(library,wheel.page+dir))
   page=wheel.page;renderWheel();warm()
 }

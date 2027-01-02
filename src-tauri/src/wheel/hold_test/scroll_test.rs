@@ -5,6 +5,76 @@ use std::process::{Child, Command};
 
 const FIXTURE_ENV: &str = "MXB_SCROLL_SURFACE";
 
+#[test]
+#[ignore = "Requires interactive Windows and a free Alt+1 binding"]
+fn wheel_scroll_fallback() {
+    run(
+        |app| {
+            wait_for(
+                app,
+                MAIN,
+                "!document.getElementById('keyHint').hidden && !!window.actions",
+            );
+            let main = app.get_webview_window(MAIN).unwrap();
+            let wheel = app.get_webview_window("wheel").unwrap();
+            wait_for(
+                app,
+                "wheel",
+                "document.querySelectorAll('.slot').length===8",
+            );
+            main.eval("setSounds(27)").unwrap();
+            let foreground = unsafe { GetForegroundWindow() };
+            open(app, &wheel);
+            let check = |page| {
+                let expected =
+                    format!("document.getElementById('page').textContent==='{page} / 4'");
+                wait_for_state(&wheel, &expected);
+                sleep(Duration::from_millis(65));
+                assert_eq!(read(&wheel, &expected), "true");
+            };
+            check(1);
+            assert_eq!(read(&wheel,"document.elementFromPoint(3,3)===document.body && document.getElementById('ring').getBoundingClientRect().width<=478"),"true");
+            eprintln!(
+                "scroll surface and dial: {}",
+                read(
+                    &wheel,
+                    "[innerWidth,innerHeight,document.getElementById('ring').offsetWidth]"
+                )
+            );
+            let dom = |y: i32| {
+                wheel.eval(format!("document.body.dispatchEvent(new WheelEvent('wheel',{{clientX:3,clientY:3,deltaY:{y},altKey:true,bubbles:true,cancelable:true}}))")).unwrap()
+            };
+            // Both native listeners registered successfully but delivered nothing.
+            dom(100);
+            check(2);
+            dom(-100);
+            check(1);
+            eprintln!("WebView fallback outside dial: 1 -> 2 -> 1");
+            sleep(Duration::from_millis(130));
+            let hwnd = wheel.hwnd().unwrap().0 as HWND;
+            let window_tick = |delta: i16| {
+                assert_ne!(
+                    unsafe { PostMessageW(hwnd, WM_MOUSEWHEEL, (delta as u16 as usize) << 16, 0) },
+                    0
+                )
+            };
+            window_tick(-120);
+            check(2);
+            window_tick(120);
+            check(1);
+            eprintln!("WM_MOUSEWHEEL fallback: 1 -> 2 -> 1");
+            sleep(Duration::from_millis(130));
+            dom(100);
+            window_tick(-120);
+            check(2);
+            eprintln!("same notch reported by both paths: only one page");
+            assert_eq!(read(&main, "actions.length"), "0");
+            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        },
+        Some(FIXTURE),
+    );
+}
+
 fn title(pid: u32) -> Vec<u16> {
     format!("魔仙堡 · 单击此处进行滚轮静音测试  {pid}")
         .encode_utf16()

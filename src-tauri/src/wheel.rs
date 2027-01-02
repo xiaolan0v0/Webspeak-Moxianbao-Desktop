@@ -122,9 +122,10 @@ enum Phase {
 enum ScrollSource {
     Hook,
     Raw,
+    Window,
 }
 
-// Both Windows paths can report the same notch. Select the first path
+// Multiple Windows paths can report the same notch. Select the first path
 // that actually delivers a delta, not the first successful registration.
 #[derive(Clone, Copy, Default)]
 struct Scroll {
@@ -149,6 +150,17 @@ fn scroll(source: ScrollSource, delta: i16) {
         state.push(source, delta);
         slot.set(state);
     })
+}
+fn wheel_message(source: ScrollSource, message: u32, data: u32) {
+    if confirm::pending().is_some() || confirm::key_released() {
+        return;
+    }
+    let delta = (data >> 16) as i16;
+    match message {
+        WM_MOUSEWHEEL => scroll(source, delta),
+        WM_MOUSEHWHEEL => scroll(source, delta.saturating_neg()),
+        _ => {}
+    }
 }
 fn flush_scroll(st: &Active) {
     let ticks = SCROLL.with(|slot| {
@@ -616,6 +628,18 @@ unsafe extern "system" fn messages(
             });
             return 0;
         }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if ACTIVE.with(|s| {
+                s.try_borrow().is_ok_and(|state| {
+                    state
+                        .as_ref()
+                        .is_some_and(|st| st.phase == Phase::Visible && !st.hold.released)
+                })
+            }) {
+                wheel_message(ScrollSource::Window, msg, wp as u32);
+                return 0;
+            }
+        }
         WM_INPUT => {
             #[cfg(test)]
             if hold_test::scripted() {
@@ -665,6 +689,11 @@ unsafe extern "system" fn messages(
                         }
                         if flags & RI_MOUSE_WHEEL != 0 {
                             scroll(ScrollSource::Raw, button.usButtonData as i16);
+                        } else if flags & RI_MOUSE_HWHEEL != 0 {
+                            scroll(
+                                ScrollSource::Raw,
+                                (button.usButtonData as i16).saturating_neg(),
+                            );
                         }
                     });
                 }

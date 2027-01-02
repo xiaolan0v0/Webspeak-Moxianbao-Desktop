@@ -122,11 +122,19 @@ fn update(app: &AppHandle, kind: &str, opts: Layout, trigger: Option<Press>) -> 
         let extent = monitor.size();
         let dim = px(508.).min(extent.width).min(extent.height);
         let start = monitor.position();
-        w.set_size(PhysicalSize::new(dim, dim))?;
-        w.set_position(PhysicalPosition::new(
-            place(start.x, extent.width, dim, 50),
-            place(start.y, extent.height, dim, 50),
-        ))?;
+        // While holding, Windows can route wheel messages to the surface
+        // under the physical pointer, far from the centred virtual pointer.
+        // Keep the manual preview compact so the settings remain accessible.
+        if trigger.is_some() {
+            w.set_size(*extent)?;
+            w.set_position(*start)?;
+        } else {
+            w.set_size(PhysicalSize::new(dim, dim))?;
+            w.set_position(PhysicalPosition::new(
+                place(start.x, extent.width, dim, 50),
+                place(start.y, extent.height, dim, 50),
+            ))?;
+        }
     } else if voice {
         let width = px(220.).min(area.size.width);
         let height = px(268.).min(area.size.height);
