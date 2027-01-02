@@ -3,6 +3,7 @@ mod confirm;
 mod gesture;
 #[cfg(test)]
 mod hold_test;
+mod motion;
 use gesture::{Aim, Hold, Step, Trigger};
 use std::{
     cell::{Cell, RefCell},
@@ -178,7 +179,7 @@ struct Active {
     app: AppHandle,
     session: u32,
     foreground: HWND,
-    mouse: Option<RAWINPUTDEVICE>,
+    mouse: Option<motion::Receiver>,
     keyboard: Option<RAWINPUTDEVICE>,
     watch: Option<confirm::Watch>,
     left_down: bool,
@@ -191,7 +192,7 @@ struct Active {
     trigger: Option<Trigger>,
     aim: Aim,
     sent: (u8, u16),
-    relative: bool,
+    motion: motion::Motion,
 }
 thread_local! {static ACTIVE:RefCell<Option<Active>>=const{RefCell::new(None)};}
 fn emit(state: &Active, code: i32) {
@@ -300,9 +301,7 @@ unsafe fn release_controls(hwnd: HWND, state: &mut Active) {
         }
     }
     state.registered = 0;
-    if let Some(previous) = state.mouse.take() {
-        RegisterRawInputDevices(&previous, 1, size_of::<RAWINPUTDEVICE>() as u32);
-    }
+    drop(state.mouse.take());
     if let Some(watch) = state.watch.as_mut() {
         watch.stop_mouse();
     }
@@ -392,7 +391,7 @@ fn modifiers() -> u32 {
 // virtual pointer. Both paths use the same native, non-activating window.
 fn select(state: &mut Active, code: i32) {
     if state.trigger.is_some() && (1..=8).contains(&code) {
-        confirm::take_motion(false);
+        state.motion.rebase();
         state.aim.select(code as u8);
         highlight(state);
     } else {
@@ -431,10 +430,7 @@ fn raw_motion(st: &mut Active, mouse: &RAWMOUSE) {
     {
         return;
     }
-    if !st.relative {
-        st.relative = true;
-        confirm::stop_tracking();
-    }
+    st.motion.raw();
     st.aim.motion(mouse.lLastX, mouse.lLastY);
 }
 
@@ -498,8 +494,8 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
             clicked |= left && !st.left_down;
             st.left_down = left;
         }
-        if visible && !st.relative {
-            let (dx, dy) = confirm::take_motion(!st.hold.released && !clicked);
+        if !st.hold.released && !clicked {
+            let (dx, dy) = st.motion.sample();
             if dx != 0 || dy != 0 {
                 st.aim.motion(dx, dy);
             }
@@ -537,11 +533,11 @@ unsafe fn show(hwnd: HWND) {
         let st = active.as_mut()?;
         SCROLL.with(|slot| slot.set(Scroll::default()));
         if st.mouse.is_none() {
-            st.mouse = temporary_input(hwnd, MOUSE);
+            st.mouse = motion::Receiver::start(hwnd);
         }
         if let Some(watch) = st.watch.as_mut() {
             st.left_down = down(VK_LBUTTON);
-            watch.watch_buttons(!st.relative);
+            watch.watch_buttons();
         }
         let mods = st.trigger.map_or(0, |t| t.mods);
         for (i, &key) in KEYS.iter().enumerate() {
@@ -605,6 +601,59 @@ fn key_up(key: u16) {
     });
 }
 
+unsafe fn on_input(hwnd: HWND, lp: LPARAM) {
+    #[cfg(test)]
+    if hold_test::scripted() {
+        return;
+    }
+    let mut raw = RAWINPUT::default();
+    let mut len = size_of::<RAWINPUT>() as u32;
+    let n = GetRawInputData(
+        lp as _,
+        RID_INPUT,
+        (&mut raw as *mut RAWINPUT).cast(),
+        &mut len,
+        size_of::<RAWINPUTHEADER>() as u32,
+    );
+    if n != u32::MAX && raw.header.dwType == RIM_TYPEKEYBOARD {
+        let keyboard = raw.data.keyboard;
+        if u32::from(keyboard.Flags) & RI_KEY_BREAK != 0 {
+            key_up(keyboard.VKey);
+        }
+    }
+    if n != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
+        let mouse = raw.data.mouse;
+        let button = mouse.Anonymous.Anonymous;
+        let flags = u32::from(button.usButtonFlags);
+        if flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
+            finish(hwnd, None);
+        } else {
+            ACTIVE.with(|s| {
+                let mut active = s.borrow_mut();
+                let Some(st) = active.as_mut() else {
+                    return;
+                };
+                raw_motion(st, &mouse);
+                if st.phase != Phase::Visible || st.hold.released || confirm::pending().is_some() {
+                    return;
+                }
+                if st.trigger.is_some() && flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+                    confirm::confirm();
+                    return;
+                }
+                if flags & RI_MOUSE_WHEEL != 0 {
+                    scroll(ScrollSource::Raw, button.usButtonData as i16);
+                } else if flags & RI_MOUSE_HWHEEL != 0 {
+                    scroll(
+                        ScrollSource::Raw,
+                        (button.usButtonData as i16).saturating_neg(),
+                    );
+                }
+            });
+        }
+    }
+}
+
 unsafe extern "system" fn messages(
     hwnd: HWND,
     msg: u32,
@@ -659,61 +708,7 @@ unsafe extern "system" fn messages(
                 return 0;
             }
         }
-        WM_INPUT => {
-            #[cfg(test)]
-            if hold_test::scripted() {
-                return DefSubclassProc(hwnd, msg, wp, lp);
-            }
-            let mut raw = RAWINPUT::default();
-            let mut len = size_of::<RAWINPUT>() as u32;
-            let n = GetRawInputData(
-                lp as _,
-                RID_INPUT,
-                (&mut raw as *mut RAWINPUT).cast(),
-                &mut len,
-                size_of::<RAWINPUTHEADER>() as u32,
-            );
-            if n != u32::MAX && raw.header.dwType == RIM_TYPEKEYBOARD {
-                let keyboard = raw.data.keyboard;
-                if u32::from(keyboard.Flags) & RI_KEY_BREAK != 0 {
-                    key_up(keyboard.VKey);
-                }
-            }
-            if n != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
-                let mouse = raw.data.mouse;
-                let button = mouse.Anonymous.Anonymous;
-                let flags = u32::from(button.usButtonFlags);
-                if flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
-                    finish(hwnd, None);
-                } else {
-                    ACTIVE.with(|s| {
-                        let mut active = s.borrow_mut();
-                        let Some(st) = active.as_mut() else {
-                            return;
-                        };
-                        raw_motion(st, &mouse);
-                        if st.phase != Phase::Visible
-                            || st.hold.released
-                            || confirm::pending().is_some()
-                        {
-                            return;
-                        }
-                        if st.trigger.is_some() && flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
-                            confirm::confirm();
-                            return;
-                        }
-                        if flags & RI_MOUSE_WHEEL != 0 {
-                            scroll(ScrollSource::Raw, button.usButtonData as i16);
-                        } else if flags & RI_MOUSE_HWHEEL != 0 {
-                            scroll(
-                                ScrollSource::Raw,
-                                (button.usButtonData as i16).saturating_neg(),
-                            );
-                        }
-                    });
-                }
-            }
-        }
+        WM_INPUT => on_input(hwnd, lp),
         WM_NCDESTROY => stop(hwnd, false),
         _ => {}
     }
@@ -745,11 +740,12 @@ pub fn attach(w: &WebviewWindow, session: u32, press: Option<Press>) -> tauri::R
             let _ = app.emit_to("main", "wheel-control", (session, 9));
             return;
         }
+        let foreground = GetForegroundWindow();
         let state = Active {
             app,
             session,
-            foreground: GetForegroundWindow(),
-            mouse: trigger.and_then(|_| temporary_input(hwnd, MOUSE)),
+            foreground,
+            mouse: trigger.and_then(|_| motion::Receiver::start(hwnd)),
             keyboard: trigger.and_then(|_| temporary_input(hwnd, KEYBOARD)),
             watch: trigger.map(confirm::Watch::start),
             left_down: false,
@@ -762,7 +758,7 @@ pub fn attach(w: &WebviewWindow, session: u32, press: Option<Press>) -> tauri::R
             trigger,
             aim: Aim::default(),
             sent: (0, 0),
-            relative: false,
+            motion: motion::Motion::start(foreground, trigger.is_some()),
         };
         ACTIVE.with(|slot| slot.replace(Some(state)));
         if SetTimer(hwnd, ID, USER_TIMER_MINIMUM, None) == 0 {
