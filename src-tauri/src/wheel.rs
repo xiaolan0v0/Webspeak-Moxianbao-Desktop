@@ -5,7 +5,7 @@ mod gesture;
 mod hold_test;
 use gesture::{Aim, Hold, Step, Trigger};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     mem::size_of,
     ptr::null_mut,
     sync::atomic::{AtomicU32, Ordering},
@@ -111,6 +111,57 @@ const TTL: Duration = Duration::from_secs(15);
 // the upper half so delayed WebView callbacks cannot close a newer wheel.
 const NATIVE: u32 = 1 << 31;
 static NEXT: AtomicU32 = AtomicU32::new(0);
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Phase {
+    Pending,
+    Visible,
+    AwaitRelease,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ScrollSource {
+    Hook,
+    Raw,
+}
+
+// Both Windows paths can report the same notch. Select the first path
+// that actually delivers a delta, not the first successful registration.
+#[derive(Clone, Copy, Default)]
+struct Scroll {
+    source: Option<ScrollSource>,
+    remainder: i32,
+    ticks: i32,
+}
+impl Scroll {
+    fn push(&mut self, source: ScrollSource, delta: i16) {
+        if delta == 0 || *self.source.get_or_insert(source) != source {
+            return;
+        }
+        self.ticks += steps(&mut self.remainder, delta);
+    }
+}
+thread_local! {
+    static SCROLL: Cell<Scroll> = Cell::new(Scroll::default());
+}
+fn scroll(source: ScrollSource, delta: i16) {
+    SCROLL.with(|slot| {
+        let mut state = slot.get();
+        state.push(source, delta);
+        slot.set(state);
+    })
+}
+fn flush_scroll(st: &Active) {
+    let ticks = SCROLL.with(|slot| {
+        let mut state = slot.get();
+        let ticks = std::mem::take(&mut state.ticks);
+        slot.set(state);
+        ticks
+    });
+    for _ in 0..ticks.unsigned_abs() {
+        emit(st, if ticks > 0 { 12 } else { 13 });
+    }
+}
+
 struct Active {
     app: AppHandle,
     session: u32,
@@ -124,13 +175,12 @@ struct Active {
     selection: SelectionKeys,
     start: Instant,
     last_hotkey: Instant,
-    visible: bool,
+    phase: Phase,
     trigger: Option<Trigger>,
     aim: Aim,
     sent: u8,
     cursor: Option<POINT>,
     relative: bool,
-    delta: i32,
 }
 thread_local! {static ACTIVE:RefCell<Option<Active>>=const{RefCell::new(None)};}
 fn emit(state: &Active, code: i32) {
@@ -155,6 +205,9 @@ pub fn begin_hold(app: &AppHandle, key: Shortcut) -> tauri::Result<()> {
         else {
             return false;
         };
+        if st.phase == Phase::AwaitRelease && (st.hold.released || confirm::key_released()) {
+            return false;
+        }
         st.last_hotkey = at;
         true
     }) {
@@ -229,18 +282,29 @@ unsafe fn temporary_input(hwnd: HWND, usage: u16) -> Option<RAWINPUTDEVICE> {
     (RegisterRawInputDevices(&request, 1, size) != 0).then_some(old)
 }
 
-unsafe fn detach(hwnd: HWND) -> Option<Active> {
-    let mut state = ACTIVE.with(|slot| slot.take())?;
-    #[cfg(test)]
-    hold_test::observation(&state);
-    KillTimer(hwnd, ID);
-    drop(state.watch.take());
+unsafe fn release_controls(hwnd: HWND, state: &mut Active) {
     for i in 0..KEYS.len() {
         if state.registered & (1 << i) != 0 {
             UnregisterHotKey(hwnd, (ID + i) as i32);
         }
     }
-    for previous in [state.mouse, state.keyboard].into_iter().flatten() {
+    state.registered = 0;
+    if let Some(previous) = state.mouse.take() {
+        RegisterRawInputDevices(&previous, 1, size_of::<RAWINPUTDEVICE>() as u32);
+    }
+    if let Some(watch) = state.watch.as_mut() {
+        watch.stop_mouse();
+    }
+}
+
+unsafe fn detach(hwnd: HWND) -> Option<Active> {
+    let mut state = ACTIVE.with(|slot| slot.take())?;
+    #[cfg(test)]
+    hold_test::observation(&state);
+    KillTimer(hwnd, ID);
+    release_controls(hwnd, &mut state);
+    drop(state.watch.take());
+    if let Some(previous) = state.keyboard {
         RegisterRawInputDevices(&previous, 1, size_of::<RAWINPUTDEVICE>() as u32);
     }
     RemoveWindowSubclass(hwnd, Some(messages), ID);
@@ -251,9 +315,43 @@ unsafe fn stop(hwnd: HWND, notify: bool) {
     let Some(state) = detach(hwnd) else {
         return;
     };
-    if notify && state.visible {
+    if notify && state.phase == Phase::Visible {
         ShowWindow(hwnd, SW_HIDE);
         emit(&state, 9);
+    }
+}
+
+// Finish exactly once. A click may occur long before Alt+1 is released.
+// Let the keyboard finish that hold without allowing it to reopen the UI.
+unsafe fn finish(hwnd: HWND, selection: Option<u8>) {
+    let result = ACTIVE.with(|cell| {
+        let mut active = cell.borrow_mut();
+        let st = active.as_mut()?;
+        if st.phase != Phase::Visible {
+            return None;
+        }
+        let wait = st.trigger.is_some()
+            && !st.hold.released
+            && !confirm::key_released()
+            && st.start.elapsed() < TTL;
+        if wait {
+            st.phase = Phase::AwaitRelease;
+            release_controls(hwnd, st);
+        }
+        Some((st.app.clone(), st.session, wait))
+    });
+    let Some((app, session, wait)) = result else {
+        return;
+    };
+    if !wait {
+        detach(hwnd);
+    }
+    ShowWindow(hwnd, SW_HIDE);
+    let _ = app.emit_to("wheel", "wheel-closed", session);
+    if let Some(slot) = selection {
+        let _ = app.emit_to("main", "wheel-release", (session, slot));
+    } else {
+        let _ = app.emit_to("main", "wheel-control", (session, 9));
     }
 }
 
@@ -320,36 +418,57 @@ fn valid_focus(state: &mut Active, hwnd: HWND, fg: HWND) -> bool {
 
 unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
     let elapsed = st.start.elapsed();
-    if elapsed >= TTL || (st.visible && IsWindowVisible(hwnd) == 0) {
+    let visible = st.phase == Phase::Visible;
+    if elapsed >= TTL || (visible && IsWindowVisible(hwnd) == 0) {
         return Step::Cancel;
+    }
+    st.hold.released |= confirm::key_released();
+    if st.phase == Phase::AwaitRelease {
+        let Some(trigger) = st.trigger else {
+            return Step::Cancel;
+        };
+        // If the entire chord was unreadable and no key-up arrives, allow
+        // a fresh attempt after a quiet interval beyond keyboard repeat delay.
+        let held = st.hold.sample(true, binding_state(trigger), elapsed);
+        if !held
+            || (st.hold.observed() == 0 && st.last_hotkey.elapsed() > Duration::from_millis(1300))
+        {
+            return Step::Cancel;
+        }
+        return Step::Wait;
     }
     // Windows may return NULL for one frame during activation. Never commit
     // or restart a wheel in that gap. A real foreground switch still cancels.
+    let mut clicked = false;
     let fg = match confirm::pending() {
         Some(confirm::End::Cancel) => return Step::Cancel,
         Some(confirm::End::Confirm(fg)) => {
-            st.hold.released = true;
+            clicked = true;
             fg
         }
         None => GetForegroundWindow(),
     };
-    if fg.is_null() && !st.foreground.is_null() && !st.hold.released {
+    if fg.is_null() && !st.foreground.is_null() && !st.hold.released && !clicked {
         return Step::Wait;
     }
     if !valid_focus(st, hwnd, fg) {
         return Step::Cancel;
     }
+    if visible {
+        // Commit outstanding notches before dispatching a same-frame release.
+        flush_scroll(st);
+    }
     let mods = modifiers();
     if let Some(trigger) = st.trigger {
-        if st.visible {
+        if visible {
             // Do not commit if the mouse was already down before opening.
             let left = down(VK_LBUTTON);
-            st.hold.released |= left && !st.left_down;
+            clicked |= left && !st.left_down;
             st.left_down = left;
         }
         // Absolute pointing devices and environments without Raw Input can
         // still use deltas from their starting desktop cursor position.
-        if st.visible && !st.relative && !st.hold.released {
+        if visible && !st.relative && !st.hold.released && !clicked {
             if let Some(p) = cursor() {
                 if let Some(old) = st.cursor.replace(p) {
                     st.aim.motion(p.x - old.x, p.y - old.y);
@@ -362,13 +481,14 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
             elapsed,
         );
         let cancel = down(VK_ESCAPE) || down(VK_RBUTTON) || down(VK_TAB) || (mods & MOD_WIN != 0);
-        let step = gesture::step(st.visible, elapsed, held, cancel, st.aim.slot);
+        st.hold.released |= !held;
+        let step = gesture::step(visible, elapsed, held && !clicked, cancel, st.aim.slot);
         // A short tap near the threshold should never flash while waiting
         // for a second sample on a keyboard without key-up notifications.
         if step == Step::Open && st.hold.waiting_for_up() {
             return Step::Wait;
         }
-        if step != Step::Wait || !st.visible {
+        if step != Step::Wait || !visible {
             return step;
         }
     }
@@ -386,6 +506,7 @@ unsafe fn show(hwnd: HWND) {
     let inputs = ACTIVE.with(|slot| {
         let mut active = slot.borrow_mut();
         let st = active.as_mut()?;
+        SCROLL.with(|slot| slot.set(Scroll::default()));
         st.mouse = temporary_input(hwnd, MOUSE);
         if let Some(watch) = st.watch.as_mut() {
             st.left_down = down(VK_LBUTTON);
@@ -403,7 +524,7 @@ unsafe fn show(hwnd: HWND) {
             }
         }
         st.selection.held = digits(st.registered);
-        st.visible = true;
+        st.phase = Phase::Visible;
         #[cfg(test)]
         hold_test::observation(st);
         Some((
@@ -411,7 +532,7 @@ unsafe fn show(hwnd: HWND) {
             (
                 st.session,
                 available(st.registered),
-                st.mouse.is_some(),
+                st.mouse.is_some() || st.watch.as_ref().is_some_and(confirm::Watch::has_buttons),
                 st.trigger.map(|t| t.id),
             ),
         ))
@@ -463,26 +584,20 @@ unsafe extern "system" fn messages(
 ) -> LRESULT {
     match msg {
         WM_TIMER if wp == ID => {
-            let step = ACTIVE.with(|s| s.borrow_mut().as_mut().map(|st| tick(hwnd, st)));
+            let step =
+                ACTIVE.with(|s| s.borrow_mut().as_mut().map(|st| (tick(hwnd, st), st.phase)));
             match step {
-                Some(Step::Open) => show(hwnd),
-                Some(Step::Release(slot)) => {
-                    // Take the session first, so a delayed notification or a
-                    // second key-up cannot play the sound a second time.
-                    if let Some(st) = detach(hwnd) {
-                        ShowWindow(hwnd, SW_HIDE);
-                        let _ = st.app.emit_to("wheel", "wheel-closed", st.session);
-                        let _ = st.app.emit_to("main", "wheel-release", (st.session, slot));
-                    }
-                }
-                Some(Step::Cancel) => stop(hwnd, true),
+                Some((Step::Open, _)) => show(hwnd),
+                Some((Step::Release(slot), _)) => finish(hwnd, Some(slot)),
+                Some((Step::Cancel, Phase::Visible)) => finish(hwnd, None),
+                Some((Step::Cancel, _)) => stop(hwnd, false),
                 _ => {}
             }
             return 0;
         }
         WM_HOTKEY if (ID..ID + KEYS.len()).contains(&wp) => {
             if wp == ID + 9 {
-                stop(hwnd, true);
+                finish(hwnd, None);
                 return 0;
             }
             ACTIVE.with(|s| {
@@ -526,12 +641,14 @@ unsafe extern "system" fn messages(
                 let button = mouse.Anonymous.Anonymous;
                 let flags = u32::from(button.usButtonFlags);
                 if flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
-                    stop(hwnd, true);
+                    finish(hwnd, None);
                 } else {
                     ACTIVE.with(|s| {
                         let mut active = s.borrow_mut();
                         let Some(st) = active.as_mut().filter(|st| {
-                            st.visible && !st.hold.released && confirm::pending().is_none()
+                            st.phase == Phase::Visible
+                                && !st.hold.released
+                                && confirm::pending().is_none()
                         }) else {
                             return;
                         };
@@ -547,10 +664,7 @@ unsafe extern "system" fn messages(
                             st.aim.motion(mouse.lLastX, mouse.lLastY);
                         }
                         if flags & RI_MOUSE_WHEEL != 0 {
-                            let ticks = steps(&mut st.delta, button.usButtonData as i16);
-                            for _ in 0..ticks.abs() {
-                                emit(st, if ticks > 0 { 12 } else { 13 });
-                            }
+                            scroll(ScrollSource::Raw, button.usButtonData as i16);
                         }
                     });
                 }
@@ -570,7 +684,7 @@ pub fn dismiss(w: &WebviewWindow, session: Option<u32>) -> tauri::Result<()> {
                 .as_ref()
                 .is_some_and(|st| Some(st.session) == session)
         }) {
-            stop(handle as HWND, true);
+            finish(handle as HWND, None);
         }
     })
 }
@@ -600,13 +714,12 @@ pub fn attach(w: &WebviewWindow, session: u32, press: Option<Press>) -> tauri::R
             selection: SelectionKeys::default(),
             start,
             last_hotkey: start,
-            visible: false,
+            phase: Phase::Pending,
             trigger,
             aim: Aim::default(),
             sent: 0,
             cursor: None,
             relative: false,
-            delta: 0,
         };
         ACTIVE.with(|slot| slot.replace(Some(state)));
         if SetTimer(hwnd, ID, USER_TIMER_MINIMUM, None) == 0 {
@@ -665,5 +778,22 @@ mod tests {
         assert_eq!(super::steps(&mut n, -120), -1);
         assert_eq!(super::steps(&mut n, 240), 2);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn one_scroll_stream_per_open_in_either_delivery_order() {
+        for (first, second) in [
+            (ScrollSource::Hook, ScrollSource::Raw),
+            (ScrollSource::Raw, ScrollSource::Hook),
+        ] {
+            let mut scroll = Scroll::default();
+            scroll.push(second, 0);
+            for delta in [-30, -90, -120, 120, 240] {
+                scroll.push(first, delta);
+                scroll.push(second, delta);
+            }
+            assert_eq!(scroll.ticks, 1);
+            assert_eq!(scroll.remainder, 0);
+        }
     }
 }

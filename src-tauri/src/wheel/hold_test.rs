@@ -6,6 +6,7 @@ use crate::{
     MAIN,
 };
 use std::{cell::Cell, thread::sleep};
+mod scroll_test;
 
 thread_local! {
     static INPUT: Cell<Option<&'static [u16]>> = const { Cell::new(None) };
@@ -37,7 +38,7 @@ pub(super) fn observation(st: &Active) {
     if !scripted() {
         eprintln!(
             "hold visible={} elapsed={:?} seen={:#x} released={} selection={}",
-            st.visible,
+            st.phase == Phase::Visible,
             st.start.elapsed(),
             st.hold.observed(),
             st.hold.released,
@@ -51,7 +52,12 @@ const CHORD: &[u16] = &[VK_MENU, VK_1];
 const FIXTURE: &str = r#"
 cfg.enabled=true
 cfg.wheel="Alt+Digit1"
-library=Array.from({length:11},(_,i)=>({key:"server:"+i,name:"测试音效 "+(i+1)}))
+window.setSounds=n=>{
+  library=Array.from({length:n},(_,i)=>({key:"server:"+i,name:"测试音效 "+(i+1)}))
+  page=0
+  cacheWheel()
+}
+setSounds(11)
 window.actions=[]
 sounds={postMessage:m=>{if(m.type==="play"||m.type==="stop")window.actions.push(m)}}
 status="connected";lastRoster=Date.now();catalog=true
@@ -98,7 +104,10 @@ fn press(app: &AppHandle) -> Instant {
 fn wait_for_state(window: &WebviewWindow, check: &str) {
     let start = Instant::now();
     while read(window, check) != "true" {
-        assert!(start.elapsed() < Duration::from_secs(2), "timeout: {check}");
+        if start.elapsed() >= Duration::from_secs(2) {
+            let state=read(window,"window.actions??[document.getElementById('page')?.textContent,document.querySelector('.slot.active kbd')?.textContent,document.body.hidden]");
+            panic!("timeout: {check}, state: {state}");
+        }
         sleep(Duration::from_millis(3));
     }
 }
@@ -262,6 +271,7 @@ fn probe(app: &AppHandle) {
     move_by(app, -55, 0);
     wait_for_state(&wheel, "!!document.querySelector('.slot.active')");
     close(app, &wheel, &[VK_ESCAPE]);
+    app.run_on_main_thread(|| key_up(VK_1)).unwrap();
     assert_eq!(read(&main, "actions.length"), "1");
     eprintln!("neutral and Escape both cancelled");
 
@@ -357,6 +367,28 @@ fn probe(app: &AppHandle) {
     }
     eprintln!("background right click and Escape cancelled without waiting for timeout");
 
+    // A terminal click must not rearm the shortcut while Alt is still down.
+    // This reproduces the partial keyboard state seen on the user's desktop.
+    queued_input(app, &[VK_LMENU]);
+    background_selection(app, &wheel);
+    let cancelled = NEXT.load(Ordering::Relaxed);
+    app.run_on_main_thread(|| confirm::button(WM_RBUTTONDOWN))
+        .unwrap();
+    wait_for_state(&wheel, "document.body.hidden");
+    for _ in 0..12 {
+        notify_hotkey();
+        sleep(Duration::from_millis(30));
+        assert!(
+            !wheel.is_visible().unwrap(),
+            "right click reopened while still held"
+        );
+    }
+    assert_eq!(cancelled, NEXT.load(Ordering::Relaxed));
+    queued_input(app, &[]);
+    sleep(Duration::from_millis(105));
+    assert_eq!(read(&main, "actions.length"), "4");
+    eprintln!("right click ignored 12 repeat messages until Alt up; no action");
+
     background_selection(app, &wheel);
     wheel
         .eval("window.dispatchEvent(new MouseEvent('mousedown',{button:0}))")
@@ -367,6 +399,7 @@ fn probe(app: &AppHandle) {
     check_hooks(app, false);
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     eprintln!("in-window click fallback confirmed the same slot with no focus change");
+    app.run_on_main_thread(|| key_up(VK_1)).unwrap();
 
     // No WM_INPUT, keyboard hook or async key state. Exercise the full
     // release path using only the hotkey receiver's message queue.
@@ -434,20 +467,140 @@ fn probe(app: &AppHandle) {
     eprintln!("matching late release from shortcut plugin ended an unreadable hold");
 
     background_selection(app, &wheel);
-    app.run_on_main_thread(|| ACTIVE.with(|s| emit(s.borrow().as_ref().unwrap(), 13)))
-        .unwrap();
+    // Exercise the same signed high word delivered to WH_MOUSE_LL, including
+    // fine deltas and duplicate Raw Input. Never scroll the real desktop.
+    app.run_on_main_thread(|| {
+        for _ in 0..2 {
+            confirm::wheel_delta((-60i16 as u32) << 16);
+            scroll(ScrollSource::Raw, -60);
+        }
+    })
+    .unwrap();
     wait_for_state(
         &wheel,
         "document.getElementById('page').textContent==='2 / 2'",
     );
-    app.run_on_main_thread(|| confirm::key(WM_KEYUP, VK_1))
+    app.run_on_main_thread(|| confirm::wheel_delta(120 << 16))
         .unwrap();
+    wait_for_state(
+        &wheel,
+        "document.getElementById('page').textContent==='1 / 2'",
+    );
+    app.run_on_main_thread(|| {
+        confirm::wheel_delta((-120i16 as u32) << 16);
+        confirm::key(WM_KEYUP, VK_1);
+    })
+    .unwrap();
     wait_for_state(
         &main,
         "actions.length===10 && actions.at(-1).key==='server:10'",
     );
     assert!(!wheel.is_visible().unwrap());
     eprintln!("wheel page change retained direction and released on the new page");
+    page_and_cancel_cases(app, &main, &wheel);
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+}
+
+fn page_and_cancel_cases(app: &AppHandle, main: &WebviewWindow, wheel: &WebviewWindow) {
+    let expect_page = |n| {
+        wait_for_state(
+            wheel,
+            &format!("document.getElementById('page').textContent==='{n} / 4'"),
+        )
+    };
+    main.eval("setSounds(27)").unwrap();
+    background_selection(app, wheel);
+    expect_page(1);
+    app.run_on_main_thread(|| {
+        scroll(ScrollSource::Raw, 120);
+        confirm::wheel_delta(120 << 16);
+    })
+    .unwrap();
+    expect_page(4);
+    app.run_on_main_thread(|| scroll(ScrollSource::Raw, -360))
+        .unwrap();
+    expect_page(3);
+    app.run_on_main_thread(|| scroll(ScrollSource::Raw, 240))
+        .unwrap();
+    expect_page(1);
+    let hwnd = wheel.hwnd().unwrap().0 as HWND;
+    for (index, page) in [(10, 4), (11, 1)] {
+        assert_ne!(unsafe { PostMessageW(hwnd, WM_HOTKEY, ID + index, 0) }, 0);
+        expect_page(page);
+    }
+    app.run_on_main_thread(|| {
+        scroll(ScrollSource::Raw, -240);
+        confirm::button(WM_LBUTTONDOWN);
+    })
+    .unwrap();
+    wait_for_state(
+        main,
+        "actions.length===11 && actions.at(-1).key==='server:18'",
+    );
+    let closed = NEXT.load(Ordering::Relaxed);
+    for _ in 0..6 {
+        notify_hotkey();
+        sleep(Duration::from_millis(35));
+    }
+    assert_eq!(NEXT.load(Ordering::Relaxed), closed);
+    assert!(!wheel.is_visible().unwrap());
+    app.run_on_main_thread(|| confirm::key(WM_KEYUP, VK_1))
+        .unwrap();
+    eprintln!(
+        "four pages: raw first, rapid reversal, wrap, page keys, click and repeated opener passed"
+    );
+
+    // Discard partial notches across sessions. A blank slot must not play
+    // an item from the previous page, even if the direction stayed selected.
+    background_selection(app, wheel);
+    expect_page(3);
+    app.run_on_main_thread(|| confirm::wheel_delta((-60i16 as u32) << 16))
+        .unwrap();
+    sleep(Duration::from_millis(45));
+    expect_page(3);
+    app.run_on_main_thread(|| confirm::button(WM_RBUTTONDOWN))
+        .unwrap();
+    wait_for_state(wheel, "document.body.hidden");
+    app.run_on_main_thread(|| key_up(VK_1)).unwrap();
+    background_selection(app, wheel);
+    app.run_on_main_thread(|| confirm::wheel_delta((-60i16 as u32) << 16))
+        .unwrap();
+    sleep(Duration::from_millis(45));
+    expect_page(3);
+    app.run_on_main_thread(|| confirm::wheel_delta((-60i16 as u32) << 16))
+        .unwrap();
+    expect_page(4);
+    move_by(app, -60, 80);
+    wait_for_state(wheel, "!document.querySelector('.slot.active')");
+    app.run_on_main_thread(|| key_up(VK_1)).unwrap();
+    wait_for_state(wheel, "document.body.hidden");
+    assert_eq!(read(main, "actions.length"), "11");
+    eprintln!("no partial notch leaked between holds; empty slot cancelled");
+
+    main.eval("setSounds(1)").unwrap();
+    open(app, wheel);
+    move_by(app, 0, -60);
+    wait_for_state(
+        wheel,
+        "document.querySelector('.slot.active kbd')?.textContent==='1'",
+    );
+    app.run_on_main_thread(|| confirm::wheel_delta(360 << 16))
+        .unwrap();
+    sleep(Duration::from_millis(45));
+    assert_eq!(
+        read(
+            wheel,
+            "document.getElementById('page').textContent==='1 / 1'"
+        ),
+        "true"
+    );
+    // Simulate timeout without leaving a window over the user's desktop.
+    app.run_on_main_thread(|| ACTIVE.with(|s| s.borrow_mut().as_mut().unwrap().start -= TTL))
+        .unwrap();
+    wait_for_state(wheel, "document.body.hidden");
+    assert_eq!(read(main, "actions.length"), "11");
+    check_hooks(app, false);
+    eprintln!("single-page scroll and timeout cancelled without replaying");
 }
 
 #[test]

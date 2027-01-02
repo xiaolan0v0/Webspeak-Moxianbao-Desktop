@@ -86,7 +86,6 @@ pub struct Hold {
 }
 
 impl Hold {
-    #[cfg(test)]
     pub fn observed(&self) -> u32 {
         self.seen
     }

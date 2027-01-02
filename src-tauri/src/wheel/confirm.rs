@@ -1,6 +1,6 @@
 //! Finish a held gesture without activating the wheel or moving the cursor.
-//! Windows runs these callbacks on the installing UI thread. They only set
-//! a one-shot flag, never block input, and never retain key or mouse data.
+//! Windows invokes both callbacks on the UI thread. Keep them short: record
+//! gesture state only, then pass the input on to the foreground application.
 use super::{Trigger, HWND, LPARAM, LRESULT, WPARAM};
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::Win32::{
@@ -17,6 +17,11 @@ pub(super) enum End {
 thread_local! {
     static CHORD: Cell<Option<Trigger>> = const { Cell::new(None) };
     static END: Cell<Option<End>> = const { Cell::new(None) };
+    static KEY_UP: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn key_released() -> bool {
+    KEY_UP.with(Cell::get)
 }
 
 pub(super) fn pending() -> Option<End> {
@@ -33,6 +38,7 @@ pub(super) fn confirm() {
 pub(super) fn key(message: u32, vk: u16) {
     match message {
         WM_KEYUP | WM_SYSKEYUP if CHORD.with(|c| c.get().is_some_and(|t| t.released_by(vk))) => {
+            KEY_UP.with(|up| up.set(true));
             confirm()
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if vk == VK_ESCAPE => END.with(|e| e.set(Some(End::Cancel))),
@@ -65,9 +71,19 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         return CallNextHookEx(null_mut(), code, wp, lp);
     }
     if code == HC_ACTION as i32 {
-        button(wp as u32);
+        if wp as u32 == WM_MOUSEWHEEL && lp != 0 {
+            wheel_delta((*(lp as *const MSLLHOOKSTRUCT)).mouseData);
+        } else {
+            button(wp as u32);
+        }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+pub(super) fn wheel_delta(data: u32) {
+    if pending().is_none() && !key_released() {
+        super::scroll(super::ScrollSource::Hook, (data >> 16) as i16);
+    }
 }
 
 pub(super) struct Watch {
@@ -78,6 +94,7 @@ pub(super) struct Watch {
 impl Watch {
     pub(super) fn start(trigger: Trigger) -> Self {
         END.with(|e| e.set(None));
+        KEY_UP.with(|up| up.set(false));
         CHORD.with(|c| c.set(Some(trigger)));
         let keyboard = unsafe {
             SetWindowsHookExW(
@@ -102,9 +119,18 @@ impl Watch {
             unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null_mut()), 0) };
     }
 
-    #[cfg(test)]
     pub(super) fn has_buttons(&self) -> bool {
         !self.mouse.is_null()
+    }
+
+    pub(super) fn stop_mouse(&mut self) {
+        if self.has_buttons() {
+            unsafe {
+                UnhookWindowsHookEx(self.mouse);
+            }
+            self.mouse = null_mut();
+        }
+        END.with(|e| e.set(None));
     }
 }
 
@@ -119,5 +145,6 @@ impl Drop for Watch {
         }
         CHORD.with(|c| c.set(None));
         END.with(|e| e.set(None));
+        KEY_UP.with(|up| up.set(false));
     }
 }

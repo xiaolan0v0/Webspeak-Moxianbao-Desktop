@@ -46,6 +46,28 @@ test("wheel wraps in both directions and empty slots never play",()=>{
   assert.deepEqual(pageOf([],8),{count:1,page:0,slots:[]})
   assert.equal(wheelAction({...pageOf(list,2),broadcast:true},2,list,true,true),null)
 })
+test("wheel pagination preserves the selected direction across partial and full pages",()=>{
+  const session=0x80000003
+  for(const length of [0,1,7,8,9,15,16,17,27,32,63,64,65,129,512]){
+    const library=Array.from({length},(_,i)=>({key:(i%2?"local:":"server:")+i}))
+    const count=Math.max(1,Math.ceil(length/8))
+    const wheel={session,hold:true,broadcast:false,...pageOf(library,0)}
+    let page=0
+    for(const distance of [-1,1,3,-2,0,2*count,-3*count,1,1,-1,-1,-1,1]){
+      Object.assign(wheel,pageOf(library,wheel.page+distance))
+      page=((page+distance)%count+count)%count
+      assert.equal(wheel.page,page)
+      assert.equal(wheel.count,count)
+      for(let slot=1;slot<=8;slot++){
+        const target=library[page*8+slot-1]
+        const code=releaseSlot(wheel,session,slot)
+        assert.equal(code,target?slot:9)
+        assert.equal(releaseSlot(wheel,session-1,slot),null)
+        assert.deepEqual(wheelAction(wheel,code,library,true,false),target?{type:"play",key:target.key}:null)
+      }
+    }
+  }
+})
 test("manual preview accepts plain digits on either keyboard",()=>{
   const list=Array.from({length:16},(_,i)=>({key:"server:"+i}))
   const state={...pageOf(list,1),broadcast:false}

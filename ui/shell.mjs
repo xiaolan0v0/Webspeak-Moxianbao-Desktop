@@ -286,7 +286,8 @@ function turn(dir,source){
   if(source!=="key"&&lastScroll&&lastScroll.dir===dir&&lastScroll.source!==source&&now-lastScroll.at<110){
     lastScroll=null;return
   }
-  lastScroll={dir,source,at:now}
+  // A page key and an immediate wheel movement are two distinct inputs.
+  lastScroll=source==="key"?null:{dir,source,at:now}
   Object.assign(wheel,pageOf(library,wheel.page+dir))
   page=wheel.page;renderWheel();warm()
 }
