@@ -141,22 +141,18 @@ pub struct Aim {
 }
 
 impl Aim {
-    // The pointer follows the hand even inside a sector. Keep it just inside
-    // the selected wedge while hysteresis is holding a boundary.
-    pub fn pointer(&self) -> (u8, u16) {
+    // Apply boundary hysteresis only to selection. Clamping the arrow at a
+    // seam would stall rotation briefly and then jump into the next wedge.
+    pub fn pointer(&self) -> (u8, f64) {
         if self.slot == 0 {
-            return (0, 0);
+            return (0, 0.0);
         }
-        let center = 45.0 * f64::from(self.slot - 1);
-        let offset = if self.digit {
-            0.0
+        let degrees = if self.digit {
+            45.0 * f64::from(self.slot - 1)
         } else {
-            (self.angle() - center + 180.0).rem_euclid(360.0) - 180.0
+            (self.angle() * 10.0).round().rem_euclid(3600.0) / 10.0
         };
-        let degrees = (center + offset.clamp(-21.0, 21.0))
-            .round()
-            .rem_euclid(360.0);
-        (self.slot, degrees as u16)
+        (self.slot, degrees)
     }
 
     fn angle(&self) -> f64 {
@@ -320,9 +316,9 @@ mod tests {
         {
             let mut aim = Aim::default();
             aim.motion(x, y);
-            assert_eq!(aim.pointer(), (i as u8 + 1, 45 * i as u16));
+            assert_eq!(aim.pointer(), (i as u8 + 1, 45.0 * i as f64));
             aim.motion(-x, -y);
-            assert_eq!(aim.pointer(), (0, 0));
+            assert_eq!(aim.pointer(), (0, 0.0));
         }
     }
 
@@ -330,14 +326,16 @@ mod tests {
     fn pointer_moves_within_the_wedge_and_tracks_digit_selection() {
         let mut aim = Aim::default();
         aim.motion(-10, -60);
-        assert_eq!(aim.pointer(), (1, 351));
+        assert_eq!(aim.pointer(), (1, 350.5));
         aim.motion(20, 0);
-        assert_eq!(aim.pointer(), (1, 9));
+        assert_eq!(aim.pointer(), (1, 9.5));
         aim.motion(17, 0);
-        assert_eq!(aim.pointer(), (1, 21));
+        assert_eq!(aim.pointer(), (1, 24.2));
+        aim.motion(2, 0);
+        assert_eq!(aim.pointer(), (2, 25.8));
         aim.select(7);
         aim.motion(2, 0);
-        assert_eq!(aim.pointer(), (7, 270));
+        assert_eq!(aim.pointer(), (7, 270.0));
     }
 
     #[test]

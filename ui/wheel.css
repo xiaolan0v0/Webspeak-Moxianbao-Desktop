@@ -15,7 +15,7 @@ body {
    A fully transparent WebView margin can be hit-test transparent on Windows. */
 body.hold { background: rgb(0 0 0 / 0.004) }
 #ring { position: absolute; inset: 0; margin: auto; width: calc(var(--unit) * 94); height: calc(var(--unit) * 94) }
-#dial, #slots { position: absolute; inset: 0; width: 100%; height: 100% }
+#dial, #pointer, #slots { position: absolute; inset: 0; width: 100%; height: 100% }
 #dial { filter: drop-shadow(0 4px 10px rgb(0 0 0 / 18%)) }
 .glass { fill: rgb(18 24 36 / 58%); stroke: rgb(255 255 255 / 24%) }
 .hub { fill: rgb(18 24 36 / 17%); stroke: rgb(255 255 255 / 18%) }
@@ -28,7 +28,9 @@ body.hold { background: rgb(0 0 0 / 0.004) }
 }
 #wedges path.active { fill: rgb(255 255 255 / 22%) }
 #wedges path.empty { cursor: default }
-#pointer { fill: white; pointer-events: none; filter: drop-shadow(0 1px 3px rgb(0 0 0 / 40%)) }
+#pointer { fill: white; pointer-events: none; transform-origin: 50% 50% }
+#pointer path { filter: drop-shadow(0 1px 3px rgb(0 0 0 / 40%)) }
+body.hold #pointer { will-change: transform }
 body.hold, body.hold * { cursor: none }
 body.hold #wedges path, body.hold .slot, body.hold .pages button { pointer-events: none }
 body.hold .pages button { visibility: hidden }

@@ -271,7 +271,7 @@ fn probe(app: &AppHandle) {
         assert!(start.elapsed() < gesture::DELAY, "missed pending state");
         sleep(Duration::from_millis(2));
     }
-    wait_for_state(&wheel, "!document.body.hidden && document.querySelector('.slot.active kbd')?.textContent==='3' && document.getElementById('pointer').getAttribute('transform')==='rotate(90 240 240)'");
+    wait_for_state(&wheel, "!document.body.hidden && document.querySelector('.slot.active kbd')?.textContent==='3' && document.getElementById('pointer').style.transform==='rotate(90deg)'");
     eprintln!("cursorless flick during hold delay selected slot 3");
     let session = NEXT.load(Ordering::Relaxed);
     for _ in 0..8 {
@@ -286,11 +286,20 @@ fn probe(app: &AppHandle) {
     assert!(wheel.is_visible().unwrap());
     assert_eq!(read(&wheel, "hideCount"), "0");
     eprintln!("repeated WM_HOTKEY kept the same session with no hidden frames");
+    wheel.eval("window.turns = new Set(); new MutationObserver(()=>turns.add(document.getElementById('pointer').style.transform)).observe(document.getElementById('pointer'),{attributes:true,attributeFilter:['style']})").unwrap();
     move_by(app, 0, 10);
     wait_for_state(
         &wheel,
-        "document.querySelector('.slot.active kbd')?.textContent==='3' && document.getElementById('pointer').getAttribute('transform')==='rotate(99 240 240)'",
+        "document.querySelector('.slot.active kbd')?.textContent==='3' && document.getElementById('pointer').style.transform==='rotate(99.5deg)'",
     );
+    assert_eq!(
+        read(
+            &wheel,
+            "matchMedia('(prefers-reduced-motion: reduce)').matches || turns.size>1"
+        ),
+        "true"
+    );
+    eprintln!("arrow animation frames: {}", read(&wheel, "turns.size"));
     assert_eq!(read(&main, "actions.length"), "0");
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     app.run_on_main_thread(|| key_up(VK_1)).unwrap();

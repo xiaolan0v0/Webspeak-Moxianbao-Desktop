@@ -1,5 +1,8 @@
+import {createPointer} from "./wheel-pointer.mjs"
+
 const bus=new BroadcastChannel("mxb.desktop.v1")
 const $=id=>document.getElementById(id)
+const pointTo=createPointer($("pointer"))
 let current=null,expiry,cached,aimSession,aimSlot=0,aimAngle=0
 const slots=[]
 function input(code,confirm=false){
@@ -33,22 +36,21 @@ function highlight(index){
     const active=index===i
     path.classList.toggle("active",active);el.classList.toggle("active",active)
   })
-  const showPointer=current?.hold&&aimed
-  $("pointer").setAttribute("visibility",showPointer?"visible":"hidden")
-  if(showPointer)$("pointer").setAttribute("transform","rotate("+aimAngle+" 240 240)")
+  pointTo(current?.hold&&aimed?aimAngle:null)
   const name=current?.empty||current?.slots[index]?.name||(aimed?"空位":"")
   if($("name").textContent!==name)$("name").textContent=name
   $("name").hidden=!name
 }
 for(let i=0;i<8;i++)slots.push(create(i))
 function paint(state){
+  if(current?.session!==state?.session)pointTo(null)
   current=state
   const hidden=!state
   if(document.body.hidden!==hidden)document.body.hidden=hidden
   clearTimeout(expiry)
   if(!state)return
   document.body.classList.toggle("hold",!!state.hold)
-  expiry=setTimeout(()=>{document.body.hidden=true;input(9)},15500)
+  expiry=setTimeout(()=>{pointTo(null);document.body.hidden=true;input(9)},15500)
   const {slots:items,buttons,count,page,preview,broadcast}=state
   $("route").textContent=preview?"预览 · 静音":broadcast?"播入频道":"仅本地"
   $("route").classList.toggle("warn",!preview&&broadcast)
@@ -91,8 +93,11 @@ await listen("wheel-show",({payload:[session,buttons,raw,trigger]})=>{
   if(cached&&current?.session!==session)paint({...cached,session,buttons,raw,hold:trigger!=null,pending:true})
 })
 await listen("wheel-aim",({payload:[session,slot,angle]})=>{
+  const sameSlot=aimSession===session&&aimSlot===slot
   aimSession=session;aimSlot=slot;aimAngle=angle
-  if(current?.hold&&current.session===session)highlight(slot-1)
+  if(!current?.hold||current.session!==session)return
+  if(sameSlot&&slot)pointTo(angle)
+  else highlight(slot-1)
 })
 await listen("wheel-closed",({payload})=>{if(current?.session===payload)paint(null)})
 bus.postMessage({ready:"wheel"})

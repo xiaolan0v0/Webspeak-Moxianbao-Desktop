@@ -191,7 +191,7 @@ struct Active {
     phase: Phase,
     trigger: Option<Trigger>,
     aim: Aim,
-    sent: (u8, u16),
+    sent: (u8, f64),
     motion: motion::Motion,
 }
 thread_local! {static ACTIVE:RefCell<Option<Active>>=const{RefCell::new(None)};}
@@ -769,7 +769,7 @@ pub fn attach(w: &WebviewWindow, session: u32, press: Option<Press>) -> tauri::R
             phase: Phase::Pending,
             trigger,
             aim: Aim::default(),
-            sent: (0, 0),
+            sent: (0, 0.0),
             motion: motion::Motion::start(foreground, trigger.is_some()),
         };
         ACTIVE.with(|slot| slot.replace(Some(state)));
