@@ -301,6 +301,9 @@ unsafe fn release_controls(hwnd: HWND, state: &mut Active) {
         }
     }
     state.registered = 0;
+    if state.mouse.is_some() && std::env::var_os("MXB_WHEEL_DIAGNOSTICS").is_some() {
+        state.motion.report();
+    }
     drop(state.mouse.take());
     if let Some(watch) = state.watch.as_mut() {
         watch.stop_mouse();
@@ -403,6 +406,7 @@ fn highlight(state: &mut Active) {
     let pointer = state.aim.pointer();
     if state.sent != pointer {
         state.sent = pointer;
+        state.motion.updates += 1;
         let _ = state
             .app
             .emit_to("wheel", "wheel-aim", (state.session, pointer.0, pointer.1));
@@ -465,6 +469,9 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
         }
         return Step::Wait;
     }
+    if mouse_input(st) {
+        return Step::Cancel;
+    }
     // Windows may return NULL for one frame during activation. Never commit
     // or restart a wheel in that gap. A real foreground switch still cancels.
     let mut clicked = false;
@@ -495,10 +502,7 @@ unsafe fn tick(hwnd: HWND, st: &mut Active) -> Step {
             st.left_down = left;
         }
         if !st.hold.released && !clicked {
-            let (dx, dy) = st.motion.sample();
-            if dx != 0 || dy != 0 {
-                st.aim.motion(dx, dy);
-            }
+            st.motion.apply(&mut st.aim);
         }
         let held = st.hold.sample(
             st.keyboard.is_some() || st.watch.as_ref().is_some_and(confirm::Watch::has_keyboard),
@@ -533,7 +537,7 @@ unsafe fn show(hwnd: HWND) {
         let st = active.as_mut()?;
         SCROLL.with(|slot| slot.set(Scroll::default()));
         if st.mouse.is_none() {
-            st.mouse = motion::Receiver::start(hwnd);
+            st.mouse = motion::Receiver::start();
         }
         if let Some(watch) = st.watch.as_mut() {
             st.left_down = down(VK_LBUTTON);
@@ -601,11 +605,7 @@ fn key_up(key: u16) {
     });
 }
 
-unsafe fn on_input(hwnd: HWND, lp: LPARAM) {
-    #[cfg(test)]
-    if hold_test::scripted() {
-        return;
-    }
+unsafe fn read_input(lp: LPARAM) -> Option<RAWINPUT> {
     let mut raw = RAWINPUT::default();
     let mut len = size_of::<RAWINPUT>() as u32;
     let n = GetRawInputData(
@@ -615,43 +615,55 @@ unsafe fn on_input(hwnd: HWND, lp: LPARAM) {
         &mut len,
         size_of::<RAWINPUTHEADER>() as u32,
     );
-    if n != u32::MAX && raw.header.dwType == RIM_TYPEKEYBOARD {
+    (n != u32::MAX && n >= size_of::<RAWINPUTHEADER>() as u32).then_some(raw)
+}
+
+unsafe fn keyboard_input(lp: LPARAM) {
+    #[cfg(test)]
+    if hold_test::scripted() {
+        return;
+    }
+    let Some(raw) = read_input(lp) else { return };
+    if raw.header.dwType == RIM_TYPEKEYBOARD {
         let keyboard = raw.data.keyboard;
         if u32::from(keyboard.Flags) & RI_KEY_BREAK != 0 {
             key_up(keyboard.VKey);
         }
     }
-    if n != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
-        let mouse = raw.data.mouse;
+}
+
+// Drain before testing for release so a wheel notch followed by key-up in
+// the same frame still selects the new page. Ignore clicks during a tap.
+unsafe fn mouse_input(st: &mut Active) -> bool {
+    #[cfg(test)]
+    if hold_test::scripted() {
+        return false;
+    }
+    while let Some(mouse) = st.mouse.as_ref().and_then(motion::Receiver::next) {
+        st.motion.packets += 1;
+        raw_motion(st, &mouse);
+        if st.phase != Phase::Visible {
+            continue;
+        }
         let button = mouse.Anonymous.Anonymous;
         let flags = u32::from(button.usButtonFlags);
         if flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
-            finish(hwnd, None);
-        } else {
-            ACTIVE.with(|s| {
-                let mut active = s.borrow_mut();
-                let Some(st) = active.as_mut() else {
-                    return;
-                };
-                raw_motion(st, &mouse);
-                if st.phase != Phase::Visible || st.hold.released || confirm::pending().is_some() {
-                    return;
-                }
-                if st.trigger.is_some() && flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
-                    confirm::confirm();
-                    return;
-                }
-                if flags & RI_MOUSE_WHEEL != 0 {
-                    scroll(ScrollSource::Raw, button.usButtonData as i16);
-                } else if flags & RI_MOUSE_HWHEEL != 0 {
-                    scroll(
-                        ScrollSource::Raw,
-                        (button.usButtonData as i16).saturating_neg(),
-                    );
-                }
-            });
+            return true;
+        }
+        if st.trigger.is_some() && flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+            confirm::confirm();
+            continue;
+        }
+        if flags & RI_MOUSE_WHEEL != 0 {
+            scroll(ScrollSource::Raw, button.usButtonData as i16);
+        } else if flags & RI_MOUSE_HWHEEL != 0 {
+            scroll(
+                ScrollSource::Raw,
+                (button.usButtonData as i16).saturating_neg(),
+            );
         }
     }
+    false
 }
 
 unsafe extern "system" fn messages(
@@ -708,7 +720,7 @@ unsafe extern "system" fn messages(
                 return 0;
             }
         }
-        WM_INPUT => on_input(hwnd, lp),
+        WM_INPUT => keyboard_input(lp),
         WM_NCDESTROY => stop(hwnd, false),
         _ => {}
     }
@@ -745,7 +757,7 @@ pub fn attach(w: &WebviewWindow, session: u32, press: Option<Press>) -> tauri::R
             app,
             session,
             foreground,
-            mouse: trigger.and_then(|_| motion::Receiver::start(hwnd)),
+            mouse: trigger.and_then(|_| motion::Receiver::start()),
             keyboard: trigger.and_then(|_| temporary_input(hwnd, KEYBOARD)),
             watch: trigger.map(confirm::Watch::start),
             left_down: false,

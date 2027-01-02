@@ -172,8 +172,20 @@ impl Aim {
     }
 
     pub fn motion(&mut self, dx: i32, dy: i32) {
-        self.x += f64::from(dx);
-        self.y += f64::from(dy);
+        self.advance(f64::from(dx), f64::from(dy), 100.0);
+    }
+
+    // A recentered game's cursor history consists of small screen-space
+    // excursions, not hardware counts. Four pixels engage the wheel, twelve
+    // saturate it, and reversing from one extreme needs at most sixteen.
+    pub fn recentered_motion(&mut self, dx: i32, dy: i32) {
+        const GAIN: f64 = 22.0 / 4.0;
+        self.advance(f64::from(dx) * GAIN, f64::from(dy) * GAIN, 12.0 * GAIN);
+    }
+
+    fn advance(&mut self, dx: f64, dy: f64, limit: f64) {
+        self.x += dx;
+        self.y += dy;
         let radius = self.x.hypot(self.y);
         // A small amount of hand jitter shouldn't replace a number selection.
         if radius < 22.0 {
@@ -182,9 +194,9 @@ impl Aim {
             }
             return;
         }
-        if radius > 100.0 {
-            self.x *= 100.0 / radius;
-            self.y *= 100.0 / radius;
+        if radius > limit {
+            self.x *= limit / radius;
+            self.y *= limit / radius;
         }
         // Clockwise from twelve o'clock. Keep a 3-degree margin at a seam.
         let angle = self.angle();
@@ -326,6 +338,26 @@ mod tests {
         aim.select(7);
         aim.motion(2, 0);
         assert_eq!(aim.pointer(), (7, 270));
+    }
+
+    #[test]
+    fn centered_game_uses_short_strokes_for_selection_reversal_and_cancel() {
+        let mut aim = Aim::default();
+        aim.recentered_motion(3, 0);
+        assert_eq!(aim.slot, 0);
+        aim.recentered_motion(1, 0);
+        assert_eq!(aim.slot, 3);
+        aim.recentered_motion(400, 0);
+        aim.recentered_motion(-16, 0);
+        assert_eq!(aim.slot, 7);
+        aim.recentered_motion(4, 0);
+        assert_eq!(aim.slot, 0);
+        aim.select(5);
+        aim.recentered_motion(1, -1);
+        assert_eq!(aim.slot, 5);
+        let mut desktop = Aim::default();
+        desktop.motion(16, 0);
+        assert_eq!(desktop.slot, 0);
     }
 
     #[test]
